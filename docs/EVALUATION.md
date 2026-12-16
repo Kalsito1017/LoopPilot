@@ -84,7 +84,7 @@ For model comparison, run the same suite with different `LLM_MODEL` / `LLM_BASE_
 - Provider tests cover JSON mode, tool structured mode, generic tool-calling passthrough, per-model pricing, retry on 503, timeout, context-limit and invalid-output classification using mocked HTTP transports. Security tests cover optional API auth, security headers, approval payload encryption, allowlist redirect blocking, path traversal.
 - Optional PostgreSQL integration test runs when `TEST_POSTGRES_URL` is set; Alembic migrations are verified with `upgrade head` + `alembic check`.
 
-Last measured local run in the build environment: **97 passed, 1 skipped** (PostgreSQL test skipped without `TEST_POSTGRES_URL`, ~92s; PostgreSQL integration separately verified against a test database and Alembic migrations verified on SQLite + PostgreSQL).
+Last measured local run in the build environment: **99 passed, 1 skipped** (PostgreSQL test skipped without `TEST_POSTGRES_URL`, ~63s; PostgreSQL integration separately verified against a test database and Alembic migrations verified on SQLite + PostgreSQL).
 
 These tests validate engine correctness, verification and recovery mechanics; they are **not** a substitute for live-model benchmark results (the scripted provider is deterministic by design).
 
@@ -96,30 +96,38 @@ These tests validate engine correctness, verification and recovery mechanics; th
 
 ## Live model results
 
-> **Status: pending valid credentials.** A baseline live run was attempted on 2026-12-15 through the running Docker stack using the configured model (`deepseek-chat` via the OpenAI-compatible provider). The provider rejected the API key with HTTP 401 (`authentication_error`, invalid API key). Every trial task failed at the planning step before any completion; measured tokens = 0 and cost = $0. Those runs are recorded only as a credential failure and are **not** valid benchmark performance results.
+Measured on 2026-12-16 against the local fixture site with real Chromium and the real model, using the OpenAI-compatible provider pointed at OpenCode Go (`https://opencode.ai/inference/go/openai/v1`, model `deepseek-v4.1-flash`). The provider sends the required stable `x-opencode-session` header and `User-Agent: looppilot/0.1`. Raw persisted runs are stored in [`docs/results/`](./results).
 
-To get real evaluation numbers, fix `LLM_API_KEY` / `LLM_BASE_URL` (and `LLM_MODEL`) in `.env`, restart the backend/Compose, and rerun:
+> Cost values below are estimates calculated from measured provider token usage × the configured rates (`$0.15` input / `$0.60` output per 1M tokens), i.e. list-price equivalent; the actual OpenCode Go subscription bills against plan allowance/list cost as reported by the provider.
 
-```bash
-# 1 trial baseline, then 3-trial final run
-curl -X POST http://127.0.0.1:8000/api/benchmarks/run \
-  -H "Content-Type: application/json" -d '{"trials": 1}'
-curl http://127.0.0.1:8000/api/benchmarks/runs/<run_id>
-```
+### Tuning timeline
 
-Record measured values from the persisted `BenchmarkRun.summary` (raw run JSON can be saved under `docs/results/` without secrets):
+| Run | Trials | Passed | Success rate (Wilson 95% CI) | Avg iterations | Tokens | Est. cost | Avg duration | Raw JSON |
+|---|---|---|---|---|---|---|---|---|
+| Baseline (1 trial) | 17 | 16/17 | 94.12% (73.0–99.0%) | 3.71 | 202,234 | $0.039629 | 20.57s | [baseline](./results/2026-12-16-baseline-1trial.json) |
+| Pre-tuning final | 51 | 49/51 | 96.08% (86.8–98.9%) | 3.55 | 616,570 | $0.123586 | 19.52s | [pre-tuning](./results/2026-12-16-pretuning-final-3trial.json) |
+| Targeted fix (`B03`, `B15`) | 6 | 6/6 | 100% (61.0–100%) | 6.00 | 131,943 | $0.025390 | 29.88s | [targeted](./results/2026-12-16-targeted-fix-3trial.json) |
+| **Final (3 trials × 17)** | **51** | **51/51** | **100% (93.0–100%)** | **3.12 ± 2.06** | **583,896** | **$0.112575** | **14.30s ± 7.69s** | [final](./results/2026-12-16-final-3trial.json) |
 
-| Field | Value (from persisted BenchmarkRun.summary) |
-|---|---|
-| Date / model / provider | _(fill from valid run)_ |
-| Trials per benchmark | |
-| Success rate (passed/total) | |
-| Avg iterations | |
-| Avg cost/total cost | |
-| Cost per successful task | |
-| Avg duration | |
-| Per-benchmark pass rates | |
-| Notable failures / recovery behavior | |
+Final run details:
+- Tokens: **583,896 total** (528,361 prompt + 55,535 completion); average estimated cost **$0.002207/task**; **cost per successful task $0.002207**; estimated total cost **$0.112575** (including B08 intentionally hitting its iteration cap).
+- Failure categories in final run: **none** (51/51 matched expected outcomes).
+- Per-benchmark results: all 17 benchmarks **3/3**; avg iterations ranged from 1.0 (`B08_budget_exceeded`, `B09_conflicting_information`, `B16_upload_requires_approval`) to 8.33 (`B03_jobs`); avg cost per trial ranged $0.000834 (`B16`) to $0.005880 (`B03`); Wilson 95% CI per benchmark with 3/3 is `[0.4385, 1.0]`.
+- Notable recovery behavior verified live: `B03_jobs` completed after incremental save/remember behavior (8.33 avg iterations); `B05_missing_element`, `B09_conflicting_information` and `B16_upload_requires_approval` correctly paused in `NEEDS_HUMAN`; `B06_recover_unexpected_state` and `B17_transient_error_recovery` recovered from unexpected/503 states and completed; `B08_budget_exceeded` stopped at 1 iteration with `BUDGET_EXCEEDED`.
+
+### What prompt/code tuning changed
+
+1. **OpenCode Go headers:** added stable `x-opencode-session` + `looppilot/0.1` User-Agent to the provider (OpenCode Go returns HTTP 400 `MissingSessionID` without them).
+2. **Dialog handling prompt guidance:** baseline `B14_dialog_handling` failed because the agent attached `dialog_action: "accept"` to an alert button; alerts are already auto-accepted and specifying `dialog_action` triggered the approval policy. Prompt now explains alerts need no `dialog_action` and that accepting confirm/prompt requires explicit need/approval. `B14` passes 3/3 in the final run.
+3. **Stateless-observation memory fixes:** pre-tuning final failures (`B03_jobs` trial 1 and `B15_multi_tab` trial 2) hit the 20-iteration cap because the planner/agent revisited pages to re-read data after navigating/switching/closing tabs. Added a `remember` action (merges fields into persistent `extracted` state) plus prompt guidance: observations are point-in-time, save records incrementally via `save_results`/`remember`, avoid raw CSS selector assertions with resolved absolute URLs, and finish while data is visible. After this, targeted `B03`/`B15` passed 6/6 and the final full run passed 51/51.
+4. Earlier workstream prompts (untrusted page content, verification, stop/recovery) remained in place; no benchmark-specific hardcoding was added.
+
+### Limitations
+
+- 51 trials gives wide Wilson intervals (93–100%); per-benchmark 3-trial CIs are necessarily broad.
+- All benchmark pages are deterministic local fixtures; real websites may add bot defenses, CAPTCHAs, complex auth, etc.
+- Costs are list-price estimates from configured rates and token usage; actual OpenCode Go plan allowance/billing may differ.
+- This run used the local backend process because the Docker daemon was unavailable at run time; the same code and `.env` is used by the Docker image after `docker compose up --build -d`.
 
 ## Metrics definitions
 

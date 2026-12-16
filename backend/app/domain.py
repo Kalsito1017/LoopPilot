@@ -72,6 +72,7 @@ class ActionType(StrEnum):
     UPLOAD = "upload"
     SWITCH_TAB = "switch_tab"
     CLOSE_TAB = "close_tab"
+    REMEMBER = "remember"
     SAVE_RESULTS = "save_results"
     FINISH = "finish"
     REQUEST_HUMAN = "request_human"

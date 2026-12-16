@@ -181,6 +181,46 @@ async def test_provider_errors_classified():
 
 
 @pytest.mark.asyncio
+async def test_opencode_go_session_headers_are_sent_and_stable():
+    seen: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), {k.lower(): v for k, v in request.headers.items()}))
+        return httpx.Response(200, json=completion_payload(content='{"ok": true}'))
+
+    provider = make_provider(handler, base_url="https://opencode.ai/inference/go/openai/v1")
+    for _ in range(2):
+        await provider.complete(
+            [{"role": "user", "content": "hi"}], schema={"type": "object"}, schema_name="x"
+        )
+    await provider.aclose()
+    assert len(seen) == 2
+    assert seen[0][0] == "https://opencode.ai/inference/go/openai/v1/chat/completions"
+    first_session = seen[0][1]["x-opencode-session"]
+    assert first_session.startswith("ses_")
+    assert seen[1][1]["x-opencode-session"] == first_session
+    assert seen[0][1]["user-agent"] == "looppilot/0.1"
+
+    # Explicit session ID is honored
+    seen.clear()
+    provider = make_provider(
+        handler,
+        base_url="https://opencode.ai/inference/go/openai/v1",
+        session_id="ses_fixed_123",
+    )
+    await provider.complete([{"role": "user", "content": "hi"}], schema={"type": "object"})
+    await provider.aclose()
+    assert seen[0][1]["x-opencode-session"] == "ses_fixed_123"
+
+    # Non-OpenCode endpoints do not get the session header
+    seen.clear()
+    provider = make_provider(handler)
+    await provider.complete([{"role": "user", "content": "hi"}], schema={"type": "object"})
+    await provider.aclose()
+    assert "x-opencode-session" not in seen[0][1]
+
+
+@pytest.mark.asyncio
 async def test_provider_per_model_pricing_and_model_override():
     captured = []
 

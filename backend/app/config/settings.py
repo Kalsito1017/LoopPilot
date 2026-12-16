@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     llm_escalation_model: str = ""
     llm_escalation_input_cost_per_mtok: float | None = None
     llm_escalation_output_cost_per_mtok: float | None = None
+    llm_user_agent: str = "looppilot/0.1"
+    llm_session_id: str = ""
 
     # --- Budgets -------------------------------------------------------------
     default_max_iterations: int = 20

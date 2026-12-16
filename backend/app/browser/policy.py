@@ -147,7 +147,14 @@ class PolicyEngine:
         if action_type in {ActionType.SWITCH_TAB, ActionType.CLOSE_TAB}:
             return PolicyDecision(allowed=True)
 
-        if action_type in {ActionType.SCROLL, ActionType.WAIT, ActionType.SAVE_RESULTS, ActionType.FINISH, ActionType.REQUEST_HUMAN}:
+        if action_type in {
+            ActionType.SCROLL,
+            ActionType.WAIT,
+            ActionType.REMEMBER,
+            ActionType.SAVE_RESULTS,
+            ActionType.FINISH,
+            ActionType.REQUEST_HUMAN,
+        }:
             return PolicyDecision(allowed=True)
 
         return PolicyDecision(

@@ -51,4 +51,10 @@ For example, the scripted integration test `test_search_task_completes_with_veri
 3. Compare runs across models/configurations using `success_rate` alongside cost. A cheaper model that produces more failed or falsely-completed tasks is worse on cost per successful task.
 4. Infrastructure costs (browser/container compute, database) should be tracked separately from model spend; they are not mixed into the model cost figures above.
 
-Live results are not yet recorded: the baseline live run attempt on 2026-12-15 failed at the provider with HTTP 401 (invalid API key), producing zero tokens and $0 measured cost. Those auth-failed trials are not performance/cost results. Fix credentials and rerun the benchmarks; see [EVALUATION.md](./EVALUATION.md#live-model-results) for the result table to fill from the measured run summary.
+### Measured live run (2026-12-16, `deepseek-v4.1-flash` via OpenCode Go)
+
+- Final 3-trial suite (51 trials, 17 benchmarks): **583,896 tokens** (528,361 prompt + 55,535 completion), **51/51 passed**, estimated list-price cost **$0.112575** (**$0.002207/task**, **$0.002207 per successful task**), avg 3.12 iterations, avg 14.30s duration.
+- Baseline 1-trial run: 16/17 passed, 202,234 tokens, estimated $0.039629 total ($0.002331/task).
+- Pre-tuning 3-trial run: 49/51 passed, 616,570 tokens, estimated $0.123586 total ($0.002423/task).
+- OpenCode Go returns `opencode.billing_source: go` with `list_cost`/`allowance` per response; LoopPilot's reported cost is an estimate from measured tokens × configured rates, while the actual plan charges usage against Go allowance/list cost. The `deepseek-v4.1-flash` catalog rates used here are $0.15 input / $0.60 output per 1M tokens.
+- Prompt/code tuning reduced average iterations from 3.55 (pre-tuning final) to 3.12 (final) on the same 3-trial suite, while fixing the two memory-loop failures. Full raw runs are in `docs/results/` and summarized in [EVALUATION.md](./EVALUATION.md#live-model-results).

@@ -438,6 +438,15 @@ class Orchestrator:
             return await controller.switch_tab(int(action["index"]))
         if kind == ActionType.CLOSE_TAB:
             return await controller.close_tab()
+        if kind == ActionType.REMEMBER:
+            fields = dict(action.get("fields") or {})
+            extracted = dict(state.get("extracted") or {})
+            extracted.update(fields)
+            state["extracted"] = extracted
+            return {
+                "remembered_fields": list(fields.keys()),
+                "extracted_keys": list(extracted.keys()),
+            }
         if kind == ActionType.SCROLL:
             return await controller.scroll(action.get("direction", "down"), action.get("amount", 600))
         if kind == ActionType.WAIT:

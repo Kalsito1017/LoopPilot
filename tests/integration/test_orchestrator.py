@@ -771,6 +771,38 @@ async def test_failed_form_submission_is_detected(settings, browser_manager, eve
 
 
 @pytest.mark.asyncio
+async def test_remember_action_persists_extracted_fields_until_finish(
+    settings, browser_manager, event_bus
+):
+    provider = ScriptedProvider(
+        [
+            plan_response(),
+            decision_response({"type": "remember", "fields": {"note": "kept", "code": "A1"}}),
+            decision_response(
+                {"type": "finish", "result": "Reported remembered facts.", "extracted": {"other": "x"}}
+            ),
+        ]
+    )
+    task_id = await create_task(
+        settings,
+        event_bus,
+        objective="Remember facts and finish.",
+        start_path="/shop",
+        criteria=[
+            {"type": "text_present", "value": "Shop"},
+            {"type": "field_equals", "path": "note", "value": "kept"},
+            {"type": "field_equals", "path": "code", "value": "A1"},
+            {"type": "field_equals", "path": "other", "value": "x"},
+        ],
+    )
+    await run_task(task_id, settings, provider, browser_manager, event_bus)
+    task, events, _ = await load_task(task_id)
+    assert task.status == "COMPLETED"
+    assert task.result["extracted"] == {"note": "kept", "code": "A1", "other": "x"}
+    assert any(e.type == "decision" and (e.data or {}).get("action", {}).get("type") == "remember" for e in events)
+
+
+@pytest.mark.asyncio
 async def test_observation_reuse_and_prompt_compaction(settings, browser_manager, event_bus):
     b = get_benchmark("B01_product_search")
     provider = ScriptedProvider(

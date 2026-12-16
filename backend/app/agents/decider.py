@@ -71,6 +71,12 @@ def validate_action(raw: Any) -> dict[str, Any]:
     if kind == ActionType.CLOSE_TAB:
         return {"type": kind}
 
+    if kind == ActionType.REMEMBER:
+        fields = raw.get("fields")
+        if not isinstance(fields, dict) or not fields:
+            raise AgentOutputError("remember requires a non-empty 'fields' object")
+        return {"type": kind, "fields": fields}
+
     if kind in {ActionType.FILL, ActionType.SELECT}:
         ref = raw.get("ref")
         if not isinstance(ref, str) or not ref.strip():

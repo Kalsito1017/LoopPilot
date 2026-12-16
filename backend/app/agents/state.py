@@ -121,6 +121,8 @@ def action_summary(action: dict[str, Any]) -> str:
         if kind == ActionType.SELECT:
             extra = f" -> {action.get('value')!r}"
         return f"{kind} {action.get('ref')}{extra}"
+    if kind == ActionType.REMEMBER:
+        return f"remember ({len(action.get('fields') or {})} fields)"
     if kind == ActionType.SAVE_RESULTS:
         return f"save_results ({len(action.get('items') or [])} items)"
     if kind == ActionType.FINISH:

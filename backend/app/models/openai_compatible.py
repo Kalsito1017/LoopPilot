@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+import uuid
 from typing import Any
 
 import httpx
@@ -89,6 +90,8 @@ class OpenAICompatibleProvider(LLMProvider):
         model_pricing: dict[str, Pricing] | None = None,
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        user_agent: str = "looppilot/0.1",
+        session_id: str | None = None,
         name: str = "openai_compatible",
         client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -106,6 +109,25 @@ class OpenAICompatibleProvider(LLMProvider):
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(timeout=timeout_seconds)
         self._endpoint = f"{self.base_url}/chat/completions"
+        self.user_agent = user_agent or "looppilot/0.1"
+        self._opencode_go = "opencode.ai/inference/go" in self.base_url.lower()
+        if session_id:
+            self.session_id: str | None = session_id
+        elif self._opencode_go:
+            self.session_id = f"ses_{uuid.uuid4().hex[:24]}"
+        else:
+            self.session_id = None
+
+    def _request_headers(self) -> dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": self.user_agent,
+        }
+        # OpenCode Go requires a stable session header for routing/cache reuse.
+        if self.session_id:
+            headers["x-opencode-session"] = self.session_id
+        return headers
 
     def _pricing_for(self, model: str) -> Pricing:
         if model in self.model_pricing:
@@ -187,10 +209,7 @@ class OpenAICompatibleProvider(LLMProvider):
             try:
                 response = await self._client.post(
                     self._endpoint,
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                    },
+                    headers=self._request_headers(),
                     json=payload,
                 )
                 latency_ms = int((time.perf_counter() - start) * 1000)
@@ -365,4 +384,6 @@ def provider_from_settings(settings: Any) -> OpenAICompatibleProvider:
         model_pricing=model_pricing,
         temperature=settings.llm_temperature,
         max_tokens=settings.llm_max_tokens,
+        user_agent=getattr(settings, "llm_user_agent", "looppilot/0.1"),
+        session_id=(getattr(settings, "llm_session_id", "") or "").strip() or None,
     )

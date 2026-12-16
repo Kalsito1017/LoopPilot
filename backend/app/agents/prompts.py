@@ -59,6 +59,7 @@ DECISION_SCHEMA: dict[str, Any] = {
                 "amount": {"type": "integer"},
                 "milliseconds": {"type": "integer"},
                 "items": {"type": "array", "items": {"type": "object"}},
+                "fields": {"type": "object"},
                 "result": {"type": "string"},
                 "extracted": {"type": "object"},
                 "reason": {"type": "string"},
@@ -92,7 +93,7 @@ SECURITY_NOTE = (
 
 ACTION_REFERENCE = """Available actions (JSON object `action.type` + fields):
 - navigate: {"type":"navigate","url":"https://..."} — go to an absolute http/https URL.
-- click: {"type":"click","ref":"e3"} — click an element reference from the current observation. Optional fields: "dialog_action":"accept"|"dismiss" and "dialog_prompt_text":"..." to handle a JavaScript dialog opened by the click (alerts are always accepted; confirm/prompt default to dismiss). Clicking a download link automatically captures the downloaded file.
+- click: {"type":"click","ref":"e3"} — click an element reference from the current observation. Clicking a download link automatically captures the downloaded file. Optional dialog fields: "dialog_action":"accept"|"dismiss" and "dialog_prompt_text":"...". IMPORTANT: alert dialogs are ALWAYS accepted automatically — do NOT set dialog_action when clicking a button that opens an alert; just click normally and the alert message is captured. confirm/prompt dialogs default to dismiss; only set "dialog_action":"accept" for confirm/prompt when the objective explicitly requires accepting (this requires human approval).
 - fill: {"type":"fill","ref":"e2","value":"text"} — type into an input/textarea.
 - select: {"type":"select","ref":"e4","value":"option value or label"} — choose an option.
 - press: {"type":"press","ref":"e2","key":"Enter"} — press a keyboard key on an element (same optional dialog fields as click).
@@ -102,7 +103,8 @@ ACTION_REFERENCE = """Available actions (JSON object `action.type` + fields):
 - back: {"type":"back"} — go back in browser history.
 - switch_tab: {"type":"switch_tab","index":1} — switch active browser tab using the Tabs list in the observation.
 - close_tab: {"type":"close_tab"} — close the active tab (when more than one tab is open).
-- save_results: {"type":"save_results","items":[{...}, ...]} — persist structured extracted records; use this when the objective asks to save/collect results.
+- remember: {"type":"remember","fields":{"key":"value"}} — merge verified facts into persistent extracted data (`extracted`) immediately. Use this before navigating away, switching tabs, or closing a tab, because previous page observations are NOT retained in later prompts.
+- save_results: {"type":"save_results","items":[{...}, ...]} — persist structured extracted records; calls append. Use this incrementally: save each verified record as soon as you see it (e.g. one job per call) rather than trying to collect all pages first.
 - finish: {"type":"finish","result":"final summary","extracted":{...}} — declare the objective achieved; include all structured findings in `extracted`.
 - request_human: {"type":"request_human","reason":"..."} — stop and ask for a human when blocked, information conflicts, required element/data is missing, or authorization is needed.
 
@@ -256,6 +258,8 @@ Success criteria rules:
 
 Planning rules:
 - 3-8 concise steps.
+- Plan to persist data while on the page that shows it (use save_results incrementally or remember), since
+  earlier page observations are not retained after navigating to other pages.
 - Respect the domain allowlist; only plan navigation to URLs derivable from the start URL or links on the page.
 - If information conflicts, required data/element is missing, or an action could be financially/security sensitive, plan to stop with request_human instead of guessing.
 """
@@ -326,7 +330,17 @@ Decision rules:
 - Use ONLY element refs (`ref`) from the CURRENT observation. Never invent refs or selectors.
 - One action per turn. Do not assume success; the engine verifies every action after execution.
 - For click/press, always provide expected_outcome assertions whenever possible (e.g., text_present,
-  url_contains, element_exists, element_count_at_least).
+  url_contains, title_contains, element_count_at_least, dialog_seen, download_count_at_least).
+  Prefer text_present/url_contains/title_contains for page expectations; avoid raw CSS selector assertions
+  because attribute selectors match raw DOM attributes (e.g. relative href values), not resolved URLs.
+- OBSERVATION MEMORY: you only see the CURRENT observation. Previous page content is not retained after
+  navigating, switching tabs, or closing a tab. Persist verified findings immediately with `remember`
+  (for extracted fields needed at finish) or `save_results` (for records; calls append). When you already
+  have the data needed to finish, call `finish` while it is visible instead of revisiting pages.
+- Do not loop revisiting pages to re-read information you already saw: save/remember each piece of data
+  before leaving its page. For multi-record tasks (e.g. job listings), save each verified item as you go.
+- Do not set dialog_action="accept" for alert buttons — alerts are accepted automatically and need no
+  dialog_action. Only accept confirm/prompt dialogs when explicitly required by the objective.
 - When the objective is achieved, use `finish` with a concise `result` and all structured findings in
   `extracted`. The engine will independently verify the task success criteria before accepting it.
 - If the objective asks to find/collect/save records, call `save_results` with the structured items

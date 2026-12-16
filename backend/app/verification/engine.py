@@ -355,7 +355,13 @@ class VerificationEngine:
             ok = added == expected_added and saved_count >= added
             add("save_results", ok, f"added={added}, expected={expected_added}, saved_count={saved_count}")
 
-        elif action_type in {ActionType.SCROLL, ActionType.WAIT, ActionType.SWITCH_TAB, ActionType.CLOSE_TAB}:
+        elif action_type in {
+            ActionType.SCROLL,
+            ActionType.WAIT,
+            ActionType.SWITCH_TAB,
+            ActionType.CLOSE_TAB,
+            ActionType.REMEMBER,
+        }:
             add("execution", True, "Action completed without error")
 
         if expected_outcome and expected_outcome.get("assertions"):

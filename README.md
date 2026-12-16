@@ -15,7 +15,7 @@ See [LoopPilot.md](./LoopPilot.md) for the original project plan and [docs/](./d
 ## Features
 
 - **Autonomous execution loop** — deterministic orchestrator; the LLM only proposes structured actions, while the engine validates, executes, verifies and bounds them.
-- **Provider-agnostic LLM layer** — OpenAI-compatible adapter (DeepSeek, OpenCode Go, OpenRouter, OpenAI, …) with JSON/structured output modes, tool calling, timeouts, retries, token accounting and cost estimation. Nothing is hardcoded to one model.
+- **Provider-agnostic LLM layer** — OpenAI-compatible adapter (DeepSeek, OpenCode Go, OpenRouter, OpenAI, …) with JSON/structured output modes, tool calling, timeouts, retries, token accounting and cost estimation. OpenCode Go requests automatically include the required stable `x-opencode-session` header and `looppilot/0.1` User-Agent. Nothing is hardcoded to one model.
 - **DOM-first observation** — compact accessibility-style observations with interactive element refs, page text, headings and screenshots stored as evidence.
 - **Verification engine** — machine-checkable assertions for pages, structured extracted data and persisted results. Outcomes: `SUCCESS`, `RETRYABLE_FAILURE`, `PERMANENT_FAILURE`, `UNEXPECTED_STATE`, `NEEDS_HUMAN`.
 - **Failure classification & recovery** — bounded retries with delay, re-inspection, plan revision, safe-state reset, human escalation, and hard stop. Never retries indefinitely.
@@ -158,7 +158,7 @@ Test categories under `tests/`:
 - `tests/integration/` — real Chromium capabilities (downloads, uploads, dialogs, iframes/shadow DOM, tabs), full orchestrator runs with a deterministic scripted LLM provider (completion, plan approval edit/reject, step-through/manual pause, editable action approvals, approval pause/resume/rejection, encrypted approval payloads, human input resume/cancel, rejected finish recovery, model escalation during recovery, observation compaction/reuse, budget exceeded, transient-error/redirect recovery, missing element, failed form submission, stale ref re-inspection, prompt-injection guardrails), full scripted benchmark coverage for all 17 benchmarks, API endpoints/auth/headers, worker crash recovery/shutdown/mid-step cancellation/concurrency/leases, inline benchmark harness, stats/compare/export, optional PostgreSQL integration test.
 - Integration tests automatically start the fixture site on a free port and use isolated temporary SQLite databases. PostgreSQL integration runs when `TEST_POSTGRES_URL` is set.
 
-Latest local run: **97 passed, 1 skipped** (PostgreSQL test skipped without `TEST_POSTGRES_URL`; verified separately against a PostgreSQL test database).
+Latest local run: **99 passed, 1 skipped** (PostgreSQL test skipped without `TEST_POSTGRES_URL`; verified separately against a PostgreSQL test database).
 
 Live LLM calls are not required for the automated suite: the engine is tested with a scripted provider, while provider HTTP behavior is covered with mocked transports.
 
@@ -216,6 +216,10 @@ docker-compose.yml, Dockerfile, .env.example
 ```
 
 ---
+
+## Live evaluation
+
+Measured 2026-12-16 on OpenCode Go `deepseek-v4.1-flash` (17 benchmarks × 3 trials): **51/51 passed (100%, Wilson 95% CI 93–100%)**, 583,896 tokens, avg 3.12 ± 2.06 iterations, avg 14.3s, estimated list-price cost $0.1126 ($0.0022/task). Raw runs: [`docs/results/`](./docs/results); full breakdown and tuning notes: [EVALUATION.md](./docs/EVALUATION.md#live-model-results).
 
 ## Documentation
 

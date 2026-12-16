@@ -50,9 +50,8 @@ Original project plan: [LoopPilot.md](./LoopPilot.md).
 - [x] Resumable `request_human` with human guidance, crash recovery for stuck active tasks, mid-step cancellation
 - [x] CI workflow (lint/type, tests, migrations + Postgres, Docker build) and security hardening (optional API auth, approval payload encryption, security headers, non-root Docker, prompt-injection defenses)
 - [x] Automated offline verification incl. scripted-provider end-to-end trials
-- [ ] Live-model benchmark trials + recorded real-world results in `docs/EVALUATION.md`
-  (baseline attempt on 2026-12-15 failed with provider HTTP 401 invalid API key before any tokens/cost; live results pending valid credentials — run `POST /api/benchmarks/run` and record measured summary)
-- [ ] Optional follow-up tuning based on measured live runs
+- [x] Live-model benchmark trials + recorded measured results in `docs/EVALUATION.md` (final 51/51, 2026-12-16; raw runs in `docs/results/`)
+- [x] Follow-up tuning based on measured live runs (dialog prompt guidance, `remember` action + stateless-memory prompt guidance)
 
 ## Definition of Done progress
 - [x] Accepts natural-language tasks
@@ -68,7 +67,7 @@ Original project plan: [LoopPilot.md](./LoopPilot.md).
 - [x] Calculates actual model costs from measured usage
 - [x] Repeatable benchmark tests
 - [x] Functional dashboard
-- [ ] Documented real-world evaluation results (harness + automated results done; live run pending valid credentials — baseline attempt returned HTTP 401)
+- [x] Documented real-world evaluation results (harness + automated tests + live 17-benchmark 3-trial run recorded)
 
 ## Follow-up batches — implemented (2026-12-16)
 
@@ -95,5 +94,10 @@ Original project plan: [LoopPilot.md](./LoopPilot.md).
 - [x] Atomic DB claims + lease heartbeats + lease-aware stale task recovery + cleanup of expired created claims; migration `0004_worker_leases`
 - [x] Cross-worker cancellation/shutdown safety; concurrency/claim/lease tests
 
-### Batch 1 — live results status
-- [ ] Still pending valid provider credentials (baseline attempt returned HTTP 401 invalid API key, 0 tokens/$0 cost). Re-run `POST /api/benchmarks/run {"trials": 1}` then final 3-trial run and record in `docs/EVALUATION.md`.
+### Batch 1 — live benchmark results ✅ (2026-12-16)
+- [x] Verified OpenCode Go credentials (`oc_sk_...`) against `https://opencode.ai/inference/go/openai/v1`, model `deepseek-v4.1-flash`; added required stable `x-opencode-session` + `User-Agent` headers (previous 401 was DeepSeek receiving a Go key; Go then required session header).
+- [x] Baseline live run (1 trial × 17): **16/17 passed**, 202,234 tokens, est. $0.039629. Fixed alert-dialog prompt guidance.
+- [x] Pre-tuning final (3 trials × 17): 49/51; failures `B03_jobs` and `B15_multi_tab` hit iteration cap due stateless observation memory loops. Added `remember` action + prompt guidance for incremental save/remember and selector guidance.
+- [x] Targeted rerun (`B03`, `B15` × 3): 6/6 passed.
+- [x] Final live run (3 trials × 17): **51/51 passed (100%, Wilson 95% CI 93.0–100%)**, avg 3.12 ± 2.06 iterations, 583,896 tokens, est. $0.112575 total ($0.002207/task), avg 14.30s ± 7.69s, no failure categories.
+- [x] Raw JSON in `docs/results/`; measured results recorded in `docs/EVALUATION.md` and `docs/COST_ANALYSIS.md`.
