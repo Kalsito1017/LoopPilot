@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 
 class CriteriaValidationError(ValueError):
@@ -116,6 +116,27 @@ class ResultContains(AssertionBase):
     value: str = Field(min_length=1)
 
 
+class DownloadCountAtLeast(AssertionBase):
+    type: Literal["download_count_at_least"]
+    count: int = Field(ge=1)
+
+
+class DownloadFilenameContains(AssertionBase):
+    type: Literal["download_filename_contains"]
+    value: str = Field(min_length=1)
+
+
+class DownloadFileExists(AssertionBase):
+    type: Literal["download_file_exists"]
+    filename_contains: str | None = None
+
+
+class DialogSeen(AssertionBase):
+    type: Literal["dialog_seen"]
+    dialog_type: Literal["alert", "confirm", "prompt", "beforeunload"] | None = None
+    message_contains: str | None = None
+
+
 Assertion = Annotated[
     Union[
         UrlContains,
@@ -133,6 +154,10 @@ Assertion = Annotated[
         SavedFieldContainsCountAtLeast,
         SavedFieldPresentAll,
         ResultContains,
+        DownloadCountAtLeast,
+        DownloadFilenameContains,
+        DownloadFileExists,
+        DialogSeen,
     ],
     Field(discriminator="type"),
 ]
@@ -155,6 +180,10 @@ ASSERTION_TYPES: list[str] = [
     "saved_field_contains_count_at_least {field, contains, count}",
     "saved_field_present_all {field}",
     "result_contains {value}",
+    "download_count_at_least {count}",
+    "download_filename_contains {value}",
+    "download_file_exists {filename_contains?}",
+    "dialog_seen {dialog_type?, message_contains?}",
 ]
 
 

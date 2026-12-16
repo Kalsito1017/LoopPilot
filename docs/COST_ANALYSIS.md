@@ -11,11 +11,13 @@ cost = (prompt_tokens / 1,000,000) * LLM_INPUT_COST_PER_MTOK
 
 Rates are configuration (`LLM_INPUT_COST_PER_MTOK`, `LLM_OUTPUT_COST_PER_MTOK`) in `.env`, so they can be matched to the actual provider/model pricing (including changing rates) without code changes. `.env.example` defaults are placeholders for DeepSeek-style pricing and should be updated to match your provider contract.
 
+Optional model escalation (`LLM_ESCALATION_MODEL`, disabled by default) has its own rate configuration (`LLM_ESCALATION_INPUT_COST_PER_MTOK`, `LLM_ESCALATION_OUTPUT_COST_PER_MTOK`, defaulting to base rates if unset). The provider applies the pricing rate matching the model used for each call.
+
 Everything is persisted:
 
 - `llm_calls` rows per task/purpose (`plan`, `replan`, `decide`) with tokens, cost, latency, model/provider and success/error status;
 - task `state.usage` aggregates prompt/completion/total tokens, cost and call count;
-- `/api/metrics` reports total tokens, total cost, average cost per task, cost per successful task, total LLM calls;
+- `/api/metrics` reports total tokens, total cost, average cost per task, cost per successful task, total LLM calls, and `model_usage` grouped by provider/model (calls, error calls, tokens, cost);
 - benchmark results store per-trial tokens/cost and run summaries compute averaged and per-successful-task cost.
 
 Costs shown in the dashboard are estimates derived from measured token usage and configured rates. Nothing is fabricated or projected as savings.
@@ -33,11 +35,12 @@ For example, the scripted integration test `test_search_task_completes_with_veri
 ## Cost optimization strategies implemented
 
 - **Deterministic engine outside the LLM** — loop control, budget checks, policy, verification, recovery and metrics use code, not LLM calls. A failed policy/verification check does not call the model just to decide policy.
-- **Compact observation** — only interactive element refs, headings and capped visible text (`MAX_OBSERVATION_CHARS`, default 6000) are sent; screenshots are evidence artifacts, not sent to a vision model.
+- **Compact observation** — main-content text extraction strips header/nav/footer chrome, interactive element refs + headings + capped visible text (`MAX_OBSERVATION_CHARS`, default 6000) are sent; post-action observations are reused instead of re-captured each iteration; element refs are stable across observations; prompt state summary is compact text; screenshots are evidence artifacts, not sent to a vision model.
 - **Bounded context** — recent action/failure/verification lists are trimmed (`MAX_HISTORY_ITEMS`, failure cap, saved-result preview cap); full saved results stay in state, not repeatedly resent in full.
 - **One plan, revised only when needed** — replanning happens only after bounded retry exhaustion, not every iteration.
 - **Bounded loops** — per-action retries, plan revisions, safe-state resets, max iterations, max duration, max tokens and max cost prevent runaway spend. `BUDGET_EXCEEDED` stops execution before another LLM call.
-- **Provider/model configurability** — swap models via `.env` and compare measured cost per successful task with the same benchmark suite; escalate tiers only based on measured results.
+- **Provider/model configurability** — swap models via `.env` and compare measured cost per successful task with the same benchmark suite; optional deterministic escalation uses the stronger model only for replans/recovery decisions (never for routine successful steps), and usage/cost is reported per model.
+- **Benchmark cost controls/statistics** — per-run `budget_overrides` cap task budgets; summaries include cost std-dev, failure categories and Wilson confidence intervals so cost per successful task can be compared across multiple runs/models.
 - **No hidden extrapolation** — actual measured usage is recorded per call and rolled up; failed LLM calls are logged too.
 
 ## Measuring live cost
@@ -48,4 +51,4 @@ For example, the scripted integration test `test_search_task_completes_with_veri
 3. Compare runs across models/configurations using `success_rate` alongside cost. A cheaper model that produces more failed or falsely-completed tasks is worse on cost per successful task.
 4. Infrastructure costs (browser/container compute, database) should be tracked separately from model spend; they are not mixed into the model cost figures above.
 
-Live results are not yet recorded in this repository because no LLM credentials were available during the build; see [EVALUATION.md](./EVALUATION.md#live-model-results) for the result table to fill from your measured run summary.
+Live results are not yet recorded: the baseline live run attempt on 2026-12-15 failed at the provider with HTTP 401 (invalid API key), producing zero tokens and $0 measured cost. Those auth-failed trials are not performance/cost results. Fix credentials and rerun the benchmarks; see [EVALUATION.md](./EVALUATION.md#live-model-results) for the result table to fill from the measured run summary.

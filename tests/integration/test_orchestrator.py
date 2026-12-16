@@ -5,13 +5,14 @@ from __future__ import annotations
 import copy
 
 import pytest
-from sqlalchemy import func, select
-
 from app.agents.orchestrator import Orchestrator
-from app.database.models import ApprovalRequest, LLMCall, Task, TaskEvent
+from app.database.models import ApprovalRequest, HumanInputRequest, LLMCall, Task, TaskEvent
 from app.database.session import session_scope
 from app.evaluation.definitions import get_benchmark, judge_benchmark_result
+from app.execution.metrics import aggregate_metrics
 from app.execution.task_manager import TaskManager
+from sqlalchemy import select
+
 from tests.helpers import (
     ScriptedProvider,
     decision_response,
@@ -224,6 +225,73 @@ async def test_human_approval_pauses_and_resumes_to_completion(settings, browser
     assert provider.purposes == ["plan", "decide", "decide", "decide"]
     assert "approval_resolved" in event_types(events)
     assert not await browser_manager.has_controller(task_id)
+
+
+@pytest.mark.asyncio
+async def test_encrypted_approval_payload_at_rest_and_resume(settings, browser_manager, event_bus):
+    from app.config.crypto import ENCRYPTED_MARKER
+    from app.execution.task_manager import serialize_approval
+    from cryptography.fernet import Fernet
+
+    settings.app_encryption_key = Fernet.generate_key().decode()
+    b = get_benchmark("B10_human_authorization")
+    provider = ScriptedProvider(
+        [
+            plan_response(),
+            dynamic(
+                lambda msgs: decision_response(
+                    {"type": "click", "ref": find_ref(msgs, "link", name="Review Order")},
+                    expected_outcome={
+                        "assertions": [{"type": "text_present", "value": "Checkout"}]
+                    },
+                )
+            ),
+            dynamic(
+                lambda msgs: decision_response(
+                    {"type": "click", "ref": find_ref(msgs, "button", name_contains="Confirm Purchase")},
+                    expected_outcome={
+                        "assertions": [{"type": "text_present", "value": "Purchase complete"}]
+                    },
+                )
+            ),
+            decision_response(
+                {
+                    "type": "finish",
+                    "result": "Purchase complete for the Mechanical Keyboard.",
+                    "extracted": {},
+                }
+            ),
+        ]
+    )
+    task_id = await create_task(
+        settings,
+        event_bus,
+        objective=b["objective"],
+        start_path=b["start_path"],
+        criteria=copy.deepcopy(b["success_criteria"]),
+    )
+    await run_task(task_id, settings, provider, browser_manager, event_bus)
+    task, _, _ = await load_task(task_id)
+    assert task.status == "NEEDS_HUMAN"
+    assert task.state["pending_approval"] is not None
+    async with session_scope() as session:
+        approval = (
+            await session.execute(select(ApprovalRequest).where(ApprovalRequest.task_id == task_id))
+        ).scalars().one()
+        assert set(approval.action.keys()) == {ENCRYPTED_MARKER}
+        assert "Confirm Purchase" not in str(approval.action)
+        decrypted_view = serialize_approval(
+            approval, encryption_key=settings.app_encryption_key
+        )
+        assert decrypted_view["action"]["action"]["type"] == "click"
+        unreadable_view = serialize_approval(approval, encryption_key="")
+        assert "error" in unreadable_view["action"]
+        manager = TaskManager(session, settings, event_bus)
+        await manager.resolve_approval(approval.id, decision="approve")
+    await run_task(task_id, settings, provider, browser_manager, event_bus)
+    task, _, _ = await load_task(task_id)
+    assert task.status == "COMPLETED"
+    assert "Purchase complete" in task.result["summary"]
 
 
 @pytest.mark.asyncio
@@ -502,7 +570,125 @@ async def test_missing_element_requests_human_without_faking_success(settings, b
         result=task.result,
     )
     assert passed, reason
+    # Human input requests are resumable, so the browser context is kept while paused.
+    assert await browser_manager.has_controller(task_id)
+    assert task.state["pending_human_request"] is not None
+    async with session_scope() as session:
+        human_request = (
+            await session.execute(
+                select(HumanInputRequest).where(HumanInputRequest.task_id == task_id)
+            )
+        ).scalars().one()
+        assert human_request.status == "PENDING"
+    await browser_manager.close_task(task_id)
+
+
+@pytest.mark.asyncio
+async def test_request_human_resumes_with_guidance(settings, browser_manager, event_bus):
+    criteria = [
+        {"type": "text_present", "value": "Order #A100"},
+        {"type": "field_equals", "path": "order_status", "value": "delivered"},
+    ]
+    provider = ScriptedProvider(
+        [
+            plan_response(),
+            dynamic(
+                lambda msgs: decision_response(
+                    {
+                        "type": "request_human",
+                        "reason": "I need confirmation that the order status should be reported.",
+                    }
+                )
+            ),
+            plan_response(),
+            decision_response(
+                {
+                    "type": "finish",
+                    "result": "Order A100 status is delivered.",
+                    "extracted": {"order_status": "delivered"},
+                }
+            ),
+        ]
+    )
+    task_id = await create_task(
+        settings,
+        event_bus,
+        objective="Report the status of order A100.",
+        start_path="/orders/A100",
+        criteria=criteria,
+    )
+    await run_task(task_id, settings, provider, browser_manager, event_bus)
+    task, events, _ = await load_task(task_id)
+    assert task.status == "NEEDS_HUMAN"
+    assert task.state["pending_human_request"] is not None
+    assert await browser_manager.has_controller(task_id)
+
+    async with session_scope() as session:
+        human_request = (
+            await session.execute(
+                select(HumanInputRequest).where(HumanInputRequest.task_id == task_id)
+            )
+        ).scalars().one()
+        assert human_request.status == "PENDING"
+        request_id = human_request.id
+        manager = TaskManager(session, settings, event_bus)
+        resolved, resumed_task = await manager.resolve_human_request(
+            request_id,
+            guidance=(
+                "The order page shows the status is Delivered. Finish with extracted "
+                "field order_status='delivered'."
+            ),
+        )
+        assert str(resolved.status) == "RESOLVED"
+        assert resumed_task.status == "CREATED"
+        assert resolved.guidance and "Delivered" in resolved.guidance
+
+    await run_task(task_id, settings, provider, browser_manager, event_bus)
+    task, events, llm_calls = await load_task(task_id)
+    assert task.status == "COMPLETED"
+    assert task.result["extracted"]["order_status"] == "delivered"
+    assert task.state["plan_revisions"] == 1
+    assert task.state["human_guidance"][-1]["request_id"] == request_id
+    assert "human_input_resolved" in event_types(events)
+    # Human guidance was included in the re-planning prompt
+    replan_prompt = provider.calls[2][-1]["content"]
+    assert "order_status='delivered'" in replan_prompt or "Human guidance" in replan_prompt
+    assert len(llm_calls) == 4
     assert not await browser_manager.has_controller(task_id)
+
+
+@pytest.mark.asyncio
+async def test_cancel_marks_human_request_cancelled(settings, browser_manager, event_bus):
+    provider = ScriptedProvider(
+        [
+            plan_response(),
+            decision_response(
+                {"type": "request_human", "reason": "Need a human decision."}
+            ),
+        ]
+    )
+    task_id = await create_task(
+        settings,
+        event_bus,
+        objective="Report the status of order A100.",
+        start_path="/orders/A100",
+        criteria=[{"type": "text_present", "value": "Order #A100"}],
+    )
+    await run_task(task_id, settings, provider, browser_manager, event_bus)
+    task, _, _ = await load_task(task_id)
+    assert task.status == "NEEDS_HUMAN"
+    assert await browser_manager.has_controller(task_id)
+    async with session_scope() as session:
+        manager = TaskManager(session, settings, event_bus)
+        cancelled = await manager.cancel_task(task_id)
+        assert cancelled.status == "CANCELLED"
+        human_request = (
+            await session.execute(
+                select(HumanInputRequest).where(HumanInputRequest.task_id == task_id)
+            )
+        ).scalars().one()
+        assert human_request.status == "CANCELLED"
+    await browser_manager.close_task(task_id)
 
 
 @pytest.mark.asyncio
@@ -582,6 +768,154 @@ async def test_failed_form_submission_is_detected(settings, browser_manager, eve
     assert passed, reason
     assert task.state["browser_actions"] == 5  # start page + 3 fills + 1 click
     assert task.state["successful_actions"] == 5
+
+
+@pytest.mark.asyncio
+async def test_observation_reuse_and_prompt_compaction(settings, browser_manager, event_bus):
+    b = get_benchmark("B01_product_search")
+    provider = ScriptedProvider(
+        [
+            plan_response(),
+            dynamic(
+                lambda msgs: decision_response(
+                    {
+                        "type": "fill",
+                        "ref": find_ref(msgs, "searchbox", name="Search products"),
+                        "value": "Mechanical Keyboard",
+                    }
+                )
+            ),
+            dynamic(
+                lambda msgs: decision_response(
+                    {"type": "click", "ref": find_ref(msgs, "button", name="Search")},
+                    expected_outcome={
+                        "description": "search results",
+                        "assertions": [{"type": "text_present", "value": "Search results"}],
+                    },
+                )
+            ),
+            decision_response(
+                {
+                    "type": "finish",
+                    "result": "Found Mechanical Keyboard at $89.99.",
+                    "extracted": {},
+                }
+            ),
+        ]
+    )
+    task_id = await create_task(
+        settings,
+        event_bus,
+        objective=b["objective"],
+        start_path=b["start_path"],
+        criteria=copy.deepcopy(b["success_criteria"]),
+    )
+    await run_task(task_id, settings, provider, browser_manager, event_bus)
+    task, events, _ = await load_task(task_id)
+    assert task.status == "COMPLETED"
+
+    # Decision prompt for iteration 2 (after filling the same page) uses compact main-content
+    # observation + compact state summary, while preserving elements and page content.
+    second_decision_prompt = provider.calls[2][-1]["content"]
+    assert "Observation mode: compact main-content snapshot" in second_decision_prompt
+    assert "vs previous: URL unchanged" in second_decision_prompt
+    assert "Execution state (structured memory):" in second_decision_prompt
+    assert "Recent actions:" in second_decision_prompt
+    assert "Search products" in second_decision_prompt
+    assert "LoopFixtures Home Shop Jobs Docs" not in second_decision_prompt
+
+    # Post-action observations are reused: only pre-iteration-1 + post screenshots are captured.
+    screenshot_files = sorted(
+        p.name for p in (settings.artifacts_path / task_id).iterdir() if p.is_file()
+    )
+    assert screenshot_files == ["iter_001.png", "iter_001_post.png", "iter_002_post.png"]
+    observation_events = [e for e in events if e.type == "observation"]
+    assert len(observation_events) == 3
+    assert observation_events[1].data["screenshot_path"].endswith("iter_001_post.png")
+    assert observation_events[2].data["screenshot_path"].endswith("iter_002_post.png")
+
+
+@pytest.mark.asyncio
+async def test_model_escalation_used_during_recovery(settings, browser_manager, event_bus):
+    settings.llm_escalation_model = "strong-model"
+    criteria = [
+        {"type": "url_contains", "value": "/docs/page/3"},
+        {"type": "text_present", "value": "security@looppilot-fixture.test"},
+        {"type": "field_equals", "path": "security_email", "value": "security@looppilot-fixture.test"},
+    ]
+    provider = ScriptedProvider(
+        [
+            plan_response(),
+            dynamic(
+                lambda msgs: decision_response(
+                    {"type": "click", "ref": find_ref(msgs, "link", name="Next: Accounts")},
+                    expected_outcome={
+                        "assertions": [{"type": "url_contains", "value": "/docs/page/2"}]
+                    },
+                )
+            ),
+            # Premature finish -> failure + recovery
+            decision_response(
+                {
+                    "type": "finish",
+                    "result": "security@looppilot-fixture.test",
+                    "extracted": {"security_email": "security@looppilot-fixture.test"},
+                }
+            ),
+            dynamic(
+                lambda msgs: decision_response(
+                    {"type": "click", "ref": find_ref(msgs, "link", name="Next: Security")},
+                    expected_outcome={
+                        "assertions": [{"type": "url_contains", "value": "/docs/page/3"}]
+                    },
+                )
+            ),
+            decision_response(
+                {
+                    "type": "finish",
+                    "result": "security@looppilot-fixture.test",
+                    "extracted": {"security_email": "security@looppilot-fixture.test"},
+                }
+            ),
+        ]
+    )
+    task_id = await create_task(
+        settings,
+        event_bus,
+        objective="Find the security contact email on the final documentation page.",
+        start_path="/docs/page/1",
+        criteria=criteria,
+    )
+    await run_task(task_id, settings, provider, browser_manager, event_bus)
+    task, events, llm_calls = await load_task(task_id)
+    assert task.status == "COMPLETED"
+    # plan(default), click(default), finish(default -> rejected), recovery click(escalated),
+    # then finish(default after success reset consecutive_failures).
+    assert provider.models == [
+        "scripted-test",
+        "scripted-test",
+        "scripted-test",
+        "strong-model",
+        "scripted-test",
+    ]
+    assert [c.model for c in llm_calls] == provider.models
+    decision_events = [e for e in events if e.type == "decision"]
+    recovery_decision = decision_events[2]
+    assert recovery_decision.data["model"] == "strong-model"
+    assert recovery_decision.data["tier"] == "escalated"
+    plan_events = [e for e in events if e.type == "plan"]
+    assert plan_events[0].data["model"] == "scripted-test"
+    assert plan_events[0].data["tier"] == "default"
+
+    async with session_scope() as session:
+        metrics = await aggregate_metrics(session)
+    usage_by_model = {entry["model"]: entry for entry in metrics["model_usage"]}
+    assert usage_by_model["scripted-test"]["calls"] == 4
+    assert usage_by_model["strong-model"]["calls"] == 1
+    assert sum(entry["calls"] for entry in metrics["model_usage"]) == 5
+    assert task.state["usage"]["cost_usd"] == pytest.approx(
+        sum(entry["cost_usd"] for entry in metrics["model_usage"])
+    )
 
 
 @pytest.mark.asyncio

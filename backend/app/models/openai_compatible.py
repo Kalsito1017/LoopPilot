@@ -86,6 +86,7 @@ class OpenAICompatibleProvider(LLMProvider):
         max_retries: int = 2,
         structured_mode: str = "json",
         pricing: Pricing | None = None,
+        model_pricing: dict[str, Pricing] | None = None,
         temperature: float = 0.0,
         max_tokens: int | None = None,
         name: str = "openai_compatible",
@@ -98,12 +99,18 @@ class OpenAICompatibleProvider(LLMProvider):
         self.max_retries = max_retries
         self.structured_mode = structured_mode if structured_mode in {"json", "tool"} else "json"
         self.pricing = pricing or Pricing()
+        self.model_pricing = dict(model_pricing or {})
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.name = name
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(timeout=timeout_seconds)
         self._endpoint = f"{self.base_url}/chat/completions"
+
+    def _pricing_for(self, model: str) -> Pricing:
+        if model in self.model_pricing:
+            return self.model_pricing[model]
+        return self.pricing
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -120,6 +127,7 @@ class OpenAICompatibleProvider(LLMProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         purpose: str = "generic",
+        model: str | None = None,
     ) -> LLMResponse:
         if not self.api_key:
             raise LLMError(
@@ -128,9 +136,10 @@ class OpenAICompatibleProvider(LLMProvider):
                 retryable=False,
             )
 
+        active_model = (model or self.model).strip() or self.model
         request_messages = [dict(m) for m in messages]
         payload: dict[str, Any] = {
-            "model": self.model,
+            "model": active_model,
             "messages": request_messages,
             "temperature": self.temperature if temperature is None else temperature,
         }
@@ -246,6 +255,7 @@ class OpenAICompatibleProvider(LLMProvider):
                 latency_ms=latency_ms,
                 structured_requested=structured_requested,
                 schema_name=schema_name,
+                active_model=active_model,
             )
 
         raise last_error or LLMError("LLM request failed")
@@ -257,6 +267,7 @@ class OpenAICompatibleProvider(LLMProvider):
         latency_ms: int,
         structured_requested: bool,
         schema_name: str,
+        active_model: str | None = None,
     ) -> LLMResponse:
         choices = data.get("choices") or []
         if not choices:
@@ -312,18 +323,19 @@ class OpenAICompatibleProvider(LLMProvider):
         total_tokens = int(
             usage_raw.get("total_tokens") or (prompt_tokens + completion_tokens)
         )
+        priced_model = active_model or self.model
         usage = LLMUsage(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
-            cost_usd=self.pricing.estimate(prompt_tokens, completion_tokens),
+            cost_usd=self._pricing_for(priced_model).estimate(prompt_tokens, completion_tokens),
         )
         return LLMResponse(
             content=content,
             structured=structured,
             tool_calls=tool_calls,
             usage=usage,
-            model=str(data.get("model") or self.model),
+            model=str(data.get("model") or priced_model),
             provider=self.name,
             latency_ms=latency_ms,
             finish_reason=choice.get("finish_reason"),
@@ -335,6 +347,13 @@ def provider_from_settings(settings: Any) -> OpenAICompatibleProvider:
         input_cost_per_mtok=settings.llm_input_cost_per_mtok,
         output_cost_per_mtok=settings.llm_output_cost_per_mtok,
     )
+    model_pricing: dict[str, Pricing] = {settings.llm_model: pricing}
+    escalation_model = getattr(settings, "escalation_model", "") or ""
+    if escalation_model:
+        esc_input, esc_output = settings.escalation_pricing_rates()
+        model_pricing[escalation_model] = Pricing(
+            input_cost_per_mtok=esc_input, output_cost_per_mtok=esc_output
+        )
     return OpenAICompatibleProvider(
         base_url=settings.llm_base_url,
         api_key=settings.llm_api_key,
@@ -343,6 +362,7 @@ def provider_from_settings(settings: Any) -> OpenAICompatibleProvider:
         max_retries=settings.llm_max_retries,
         structured_mode=settings.llm_structured_mode,
         pricing=pricing,
+        model_pricing=model_pricing,
         temperature=settings.llm_temperature,
         max_tokens=settings.llm_max_tokens,
     )

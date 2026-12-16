@@ -15,6 +15,8 @@ interface FormState {
   criteriaJson: string;
   maxIterations: string;
   maxCostUsd: string;
+  requirePlanApproval: boolean;
+  stepMode: boolean;
 }
 
 const EMPTY_FORM: FormState = {
@@ -23,6 +25,8 @@ const EMPTY_FORM: FormState = {
   criteriaJson: "",
   maxIterations: "",
   maxCostUsd: "",
+  requirePlanApproval: false,
+  stepMode: false,
 };
 
 export function TasksPage({ config, onDataChanged }: Props) {
@@ -121,7 +125,9 @@ export function TasksPage({ config, onDataChanged }: Props) {
         return;
       }
     }
-    const configOverrides: Record<string, number> = {};
+    const configOverrides: Record<string, number | boolean> = {};
+    if (form.requirePlanApproval) configOverrides.require_plan_approval = true;
+    if (form.stepMode) configOverrides.step_mode = true;
     if (form.maxIterations.trim()) {
       const value = Number(form.maxIterations);
       if (!Number.isFinite(value) || value <= 0) {
@@ -261,6 +267,28 @@ export function TasksPage({ config, onDataChanged }: Props) {
                     onChange={(e) => setForm({ ...form, maxCostUsd: e.target.value })}
                   />
                 </div>
+              </div>
+              <div className="space-y-2">
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 accent-sky-500"
+                    checked={form.requirePlanApproval}
+                    onChange={(e) =>
+                      setForm({ ...form, requirePlanApproval: e.target.checked })
+                    }
+                  />
+                  Require human approval of the plan before execution
+                </label>
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 accent-sky-500"
+                    checked={form.stepMode}
+                    onChange={(e) => setForm({ ...form, stepMode: e.target.checked })}
+                  />
+                  Step-through mode (pause after each iteration)
+                </label>
               </div>
             </div>
           )}

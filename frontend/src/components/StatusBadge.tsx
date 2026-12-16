@@ -12,6 +12,7 @@ const STYLES: Record<string, string> = {
   PENDING: "bg-amber-500/15 text-amber-300 border-amber-500/30",
   APPROVED: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
   REJECTED: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+  RESOLVED: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
 };
 
 export function StatusBadge({ status }: { status: TaskStatus | string }) {
@@ -36,7 +37,10 @@ export function eventColor(type: string): string {
     case "human_requested":
       return "text-orange-300";
     case "approval_resolved":
+    case "human_input_resolved":
       return "text-emerald-300";
+    case "checkpoint":
+      return "text-amber-300";
     case "plan":
       return "text-violet-300";
     case "decision":

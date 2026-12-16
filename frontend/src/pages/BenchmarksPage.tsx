@@ -1,11 +1,22 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../services/api";
-import type { BenchmarkDefinition, BenchmarkRun, ConfigInfo } from "../types";
+import type {
+  BenchmarkComparison,
+  BenchmarkDefinition,
+  BenchmarkRun,
+  ConfigInfo,
+} from "../types";
 import { StatusBadge } from "../components/StatusBadge";
 
 function pct(value: number | undefined): string {
   if (!value) return "0%";
   return `${(value * 100).toFixed(1)}%`;
+}
+
+function pctWithCI(value: number | undefined, ci: [number, number] | null | undefined): string {
+  const base = pct(value);
+  if (!ci) return base;
+  return `${base} (95% CI ${Math.round(ci[0] * 100)}–${Math.round(ci[1] * 100)}%)`;
 }
 
 function formatDuration(ms: number | undefined): string {
@@ -29,6 +40,10 @@ export function BenchmarksPage({ config }: { config: ConfigInfo | null }) {
   const [selectedRun, setSelectedRun] = useState<BenchmarkRun | null>(null);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [compareIds, setCompareIds] = useState<Set<string>>(new Set());
+  const [comparison, setComparison] = useState<BenchmarkComparison | null>(null);
+  const [comparing, setComparing] = useState(false);
+  const [exportingId, setExportingId] = useState<string | null>(null);
 
   const refreshRuns = useCallback(async () => {
     try {
@@ -115,6 +130,41 @@ export function BenchmarksPage({ config }: { config: ConfigInfo | null }) {
     definitions.forEach((d) => map.set(d.id, d.name));
     return map;
   }, [definitions]);
+
+  const toggleCompare = (runId: string) => {
+    setCompareIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(runId)) next.delete(runId);
+      else next.add(runId);
+      return next;
+    });
+  };
+
+  const loadComparison = async () => {
+    if (compareIds.size < 2) return;
+    setComparing(true);
+    setError(null);
+    try {
+      const orderedIds = runs.filter((r) => compareIds.has(r.id)).map((r) => r.id);
+      const data = await api.compareBenchmarkRuns(orderedIds);
+      setComparison(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setComparing(false);
+    }
+  };
+
+  const handleExport = async (runId: string) => {
+    setExportingId(runId);
+    try {
+      await api.exportBenchmarkRun(runId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportingId(null);
+    }
+  };
 
   const summary = selectedRun?.summary || {};
   const results = selectedRun?.results || [];
@@ -206,37 +256,181 @@ export function BenchmarksPage({ config }: { config: ConfigInfo | null }) {
         </div>
 
         <div className="card p-4">
-          <h2 className="text-sm font-semibold text-slate-200">Benchmark runs</h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-slate-200">Benchmark runs</h2>
+            {compareIds.size >= 2 && (
+              <button
+                type="button"
+                className="btn-primary px-2 py-1 text-xs"
+                onClick={loadComparison}
+                disabled={comparing}
+              >
+                {comparing ? "Comparing…" : `Compare selected (${compareIds.size})`}
+              </button>
+            )}
+          </div>
+          <p className="mt-1 text-[11px] text-slate-500">
+            Tick two or more runs to compare success rates, confidence intervals, iterations and cost.
+          </p>
           <div className="mt-3 space-y-1.5">
             {runs.length === 0 && (
               <p className="py-3 text-xs text-slate-500">No runs yet.</p>
             )}
             {runs.map((run) => (
-              <button
+              <div
                 key={run.id}
-                type="button"
-                onClick={() => setSelectedRunId(run.id)}
-                className={`w-full rounded-lg border p-3 text-left ${
+                className={`flex items-start gap-2 rounded-lg border p-3 ${
                   selectedRunId === run.id
                     ? "border-sky-700/70 bg-sky-950/20"
-                    : "border-slate-800 bg-slate-950/30 hover:border-slate-700"
+                    : "border-slate-800 bg-slate-950/30"
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <StatusBadge status={run.status} />
-                  <span className="text-[10px] text-slate-500">
-                    {run.summary?.passed ?? 0}/{run.summary?.total_trials ?? 0} passed
-                  </span>
-                </div>
-                <p className="mt-1.5 text-xs text-slate-300">{run.name}</p>
-                <p className="mt-0.5 font-mono text-[10px] text-slate-500">{run.id}</p>
-              </button>
+                <input
+                  type="checkbox"
+                  title="Select for comparison"
+                  className="mt-1 h-4 w-4 accent-sky-500"
+                  checked={compareIds.has(run.id)}
+                  onChange={() => toggleCompare(run.id)}
+                />
+                <button
+                  type="button"
+                  onClick={() => setSelectedRunId(run.id)}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <StatusBadge status={run.status} />
+                    <span className="text-[10px] text-slate-500">
+                      {run.summary?.passed ?? 0}/{run.summary?.total_trials ?? 0} passed
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-xs text-slate-300">{run.name}</p>
+                  <p className="mt-0.5 font-mono text-[10px] text-slate-500">{run.id}</p>
+                  {run.summary?.success_rate_ci95 && (
+                    <p className="mt-0.5 text-[10px] text-slate-500">
+                      95% CI {Math.round(run.summary.success_rate_ci95[0] * 100)}–
+                      {Math.round(run.summary.success_rate_ci95[1] * 100)}%
+                    </p>
+                  )}
+                </button>
+              </div>
             ))}
           </div>
         </div>
       </div>
 
       <div className="space-y-4 xl:col-span-7">
+        {comparison && (
+          <div className="card border-sky-700/50 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-slate-200">Run comparison</h2>
+              <button
+                type="button"
+                className="text-xs text-slate-400 hover:text-slate-200"
+                onClick={() => setComparison(null)}
+              >
+                Close comparison
+              </button>
+            </div>
+            <div className="mt-3 overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-500">
+                  <tr>
+                    <th className="py-1.5 pr-3 font-medium">Metric</th>
+                    {comparison.runs.map((run) => (
+                      <th key={run.id} className="py-1.5 pr-3 font-medium">
+                        <div className="text-slate-300">{run.name}</div>
+                        <div className="font-mono text-[10px] text-slate-500">{run.id}</div>
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {[
+                    [
+                      "Success rate (95% CI)",
+                      (run: BenchmarkRun) =>
+                        pctWithCI(run.summary?.success_rate, run.summary?.success_rate_ci95),
+                    ],
+                    [
+                      "Trials (passed/total)",
+                      (run: BenchmarkRun) =>
+                        `${run.summary?.passed ?? 0}/${run.summary?.total_trials ?? 0}`,
+                    ],
+                    [
+                      "Avg iterations",
+                      (run: BenchmarkRun) =>
+                        `${run.summary?.avg_iterations ?? 0}${run.summary?.iterations_std ? ` ± ${run.summary.iterations_std}` : ""}`,
+                    ],
+                    ["Avg cost", (run: BenchmarkRun) => formatCost(run.summary?.avg_cost_usd)],
+                    [
+                      "Cost / success",
+                      (run: BenchmarkRun) =>
+                        formatCost(run.summary?.cost_per_successful_task_usd),
+                    ],
+                    [
+                      "Avg duration",
+                      (run: BenchmarkRun) =>
+                        `${formatDuration(run.summary?.avg_duration_ms)}${run.summary?.duration_std_ms ? ` ± ${formatDuration(run.summary.duration_std_ms)}` : ""}`,
+                    ],
+                    [
+                      "Failure categories",
+                      (run: BenchmarkRun) => {
+                        const entries = Object.entries(run.summary?.failure_categories || {});
+                        return entries.length
+                          ? entries.map(([k, v]) => `${k}: ${v}`).join(", ")
+                          : "none";
+                      },
+                    ],
+                  ].map(([label, getter]) => (
+                    <tr key={label as string} className="border-t border-slate-800/70">
+                      <td className="py-1.5 pr-3 text-slate-400">{label as string}</td>
+                      {comparison.runs.map((run) => (
+                        <td key={run.id} className="py-1.5 pr-3 font-mono text-slate-200">
+                          {(getter as (r: BenchmarkRun) => string)(run)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <h3 className="mt-4 text-xs font-semibold text-slate-300">Per-benchmark success rates</h3>
+            <div className="mt-2 overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-500">
+                  <tr>
+                    <th className="py-1.5 pr-3 font-medium">Benchmark</th>
+                    {comparison.runs.map((run) => (
+                      <th key={run.id} className="py-1.5 pr-3 font-medium">
+                        {run.id}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {Object.entries(comparison.benchmarks).map(([benchmarkId, bench]) => (
+                    <tr key={benchmarkId} className="border-t border-slate-800/70">
+                      <td className="py-1.5 pr-3 text-slate-300">
+                        <span className="font-mono text-[10px] text-slate-500">{benchmarkId}</span>
+                        <div>{bench.name}</div>
+                      </td>
+                      {comparison.runs.map((run) => {
+                        const entry = bench.runs[run.id];
+                        return (
+                          <td key={run.id} className="py-1.5 pr-3 text-slate-200">
+                            {entry
+                              ? `${pctWithCI(entry.success_rate, entry.success_rate_ci95)} (${entry.passed}/${entry.trials})`
+                              : "—"}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
         {!selectedRun ? (
           <div className="card flex min-h-[20rem] items-center justify-center p-8 text-sm text-slate-500">
             Run the benchmark suite to see measured success, cost, and iteration results.
@@ -249,23 +443,51 @@ export function BenchmarksPage({ config }: { config: ConfigInfo | null }) {
                   <h2 className="text-sm font-semibold text-slate-200">{selectedRun.name}</h2>
                   <p className="font-mono text-[11px] text-slate-500">{selectedRun.id}</p>
                 </div>
-                <StatusBadge status={selectedRun.status} />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    className="btn-ghost px-2 py-1 text-xs"
+                    onClick={() => handleExport(selectedRun.id)}
+                    disabled={exportingId === selectedRun.id}
+                  >
+                    {exportingId === selectedRun.id ? "Exporting…" : "Export JSON"}
+                  </button>
+                  <StatusBadge status={selectedRun.status} />
+                </div>
               </div>
               <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
                 {[
-                  ["Success rate", pct(summary.success_rate)],
+                  [
+                    "Success rate",
+                    pctWithCI(summary.success_rate, summary.success_rate_ci95),
+                  ],
                   ["Passed", `${summary.passed ?? 0}/${summary.total_trials ?? 0}`],
-                  ["Avg iterations", `${summary.avg_iterations ?? 0}`],
+                  [
+                    "Avg iterations",
+                    `${summary.avg_iterations ?? 0}${summary.iterations_std ? ` ± ${summary.iterations_std}` : ""}`,
+                  ],
                   ["Avg cost", formatCost(summary.avg_cost_usd)],
                   ["Cost / success", formatCost(summary.cost_per_successful_task_usd)],
                   ["Avg time", formatDuration(summary.avg_duration_ms)],
                 ].map(([label, value]) => (
                   <div key={label} className="rounded-lg border border-slate-800 p-3">
                     <div className="panel-title">{label}</div>
-                    <div className="mt-1 truncate text-lg font-semibold text-slate-100">{value}</div>
+                    <div className="mt-1 text-lg font-semibold text-slate-100">{value}</div>
                   </div>
                 ))}
               </div>
+              {summary.failure_categories && Object.keys(summary.failure_categories).length > 0 && (
+                <div className="mt-3 flex flex-wrap gap-1.5 text-[11px]">
+                  {Object.entries(summary.failure_categories).map(([category, count]) => (
+                    <span
+                      key={category}
+                      className="rounded-full border border-rose-800/60 bg-rose-950/30 px-2 py-0.5 text-rose-300"
+                    >
+                      {category}: {String(count)}
+                    </span>
+                  ))}
+                </div>
+              )}
               {summary.model && (
                 <p className="mt-3 text-xs text-slate-500">
                   Model: <span className="text-slate-300">{summary.model.model}</span> · provider{" "}

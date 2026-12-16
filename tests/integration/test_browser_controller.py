@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-
 from app.browser.controller import ActionExecutionError
 from app.domain import FailureCategory
 
@@ -30,6 +29,10 @@ async def test_observe_fill_click_verify(settings, browser_manager):
     assert "Mechanical Keyboard" in post["text"]
     assert "$89.99" in post["text"]
     assert (await controller.count_selector(".product-card")) == 1
+    # Observation text excludes page chrome but still includes interactive nav elements.
+    assert "LoopFixtures Home Shop Jobs Docs" not in obs["text"]
+    assert "LoopFixtures" not in obs["text"]
+    assert any(el["name"] == "Jobs" and el["role"] == "link" for el in obs["elements"])
     await browser_manager.close_task("task_browser_test")
 
 
@@ -54,6 +57,32 @@ async def test_stale_ref_and_missing_element_errors(settings, browser_manager):
     assert selected["selected_values"] == ["yes"]
     assert isinstance(search_input["ref"], str)
     await browser_manager.close_task("task_browser_errors")
+
+
+@pytest.mark.asyncio
+async def test_element_refs_are_stable_across_observations(settings, browser_manager):
+    controller = await browser_manager.get_or_create("task_stable_refs")
+    await controller.goto(f"{settings.fixture_base_url}/forms/feedback")
+    first = await controller.observe(1)
+    name_field = next(el for el in first["elements"] if el["name"] == "Name")
+    await controller.fill(name_field["ref"], "Alex")
+    second = await controller.observe(1, label="post")
+    same_field = next(el for el in second["elements"] if el["name"] == "Name")
+    assert same_field["ref"] == name_field["ref"]
+    assert same_field["value"] == "Alex"
+
+    # Dynamically added interactive element gets a fresh unique ref.
+    await controller.page.evaluate(
+        "() => { const b = document.createElement('button'); b.id='dynamic-btn';"
+        "b.textContent='Dynamic action'; document.querySelector('main').appendChild(b); }"
+    )
+    third = await controller.observe(2)
+    refs = [el["ref"] for el in third["elements"]]
+    assert len(refs) == len(set(refs))
+    new_button = next(el for el in third["elements"] if el["name"] == "Dynamic action")
+    assert new_button["ref"] != name_field["ref"]
+    assert new_button["ref"] not in {el["ref"] for el in second["elements"]}
+    await browser_manager.close_task("task_stable_refs")
 
 
 @pytest.mark.asyncio

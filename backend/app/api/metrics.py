@@ -23,10 +23,11 @@ async def health(request: Request) -> dict[str, Any]:
         "app": settings.app_name,
         "environment": settings.environment,
         "database": "ok" if db_ok else "unavailable",
-        "provider": getattr(request.app.state, "provider", None).name if getattr(request.app.state, "provider", None) else None,
+        "provider": getattr(getattr(request.app.state, "provider", None), "name", None),
         "model": settings.llm_model,
         "llm_configured": bool(settings.llm_api_key),
         "worker_enabled": bool(settings.worker_enabled),
+        "auth_required": bool(settings.api_auth_token.strip()),
     }
 
 
@@ -44,6 +45,10 @@ async def public_config(request: Request) -> dict[str, Any]:
             "configured": bool(settings.llm_api_key),
             "input_cost_per_mtok": settings.llm_input_cost_per_mtok,
             "output_cost_per_mtok": settings.llm_output_cost_per_mtok,
+            "escalation_model": settings.escalation_model or None,
+            "escalation_enabled": bool(settings.escalation_model),
+            "escalation_input_cost_per_mtok": settings.escalation_pricing_rates()[0],
+            "escalation_output_cost_per_mtok": settings.escalation_pricing_rates()[1],
         },
         "budgets": {
             "max_iterations": settings.default_max_iterations,
@@ -60,6 +65,11 @@ async def public_config(request: Request) -> dict[str, Any]:
         },
         "fixture_base_url": settings.fixture_base_url,
         "worker_enabled": settings.worker_enabled,
+        "worker": {
+            "concurrency": settings.worker_concurrency,
+            "lease_seconds": settings.worker_lease_seconds,
+            "poll_interval_seconds": settings.worker_poll_interval_seconds,
+        },
         "browser": {
             "headless": settings.browser_headless,
             "screenshots_enabled": settings.browser_screenshots_enabled,

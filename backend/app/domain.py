@@ -54,6 +54,12 @@ class ApprovalStatus(StrEnum):
     REJECTED = "REJECTED"
 
 
+class HumanRequestStatus(StrEnum):
+    PENDING = "PENDING"
+    RESOLVED = "RESOLVED"
+    CANCELLED = "CANCELLED"
+
+
 class ActionType(StrEnum):
     NAVIGATE = "navigate"
     CLICK = "click"
@@ -63,6 +69,9 @@ class ActionType(StrEnum):
     SCROLL = "scroll"
     WAIT = "wait"
     BACK = "back"
+    UPLOAD = "upload"
+    SWITCH_TAB = "switch_tab"
+    CLOSE_TAB = "close_tab"
     SAVE_RESULTS = "save_results"
     FINISH = "finish"
     REQUEST_HUMAN = "request_human"
@@ -77,6 +86,9 @@ BROWSER_ACTION_TYPES = {
     ActionType.SCROLL,
     ActionType.WAIT,
     ActionType.BACK,
+    ActionType.UPLOAD,
+    ActionType.SWITCH_TAB,
+    ActionType.CLOSE_TAB,
 }
 
 
@@ -93,7 +105,9 @@ class EventType(StrEnum):
     APPROVAL_REQUESTED = "approval_requested"
     APPROVAL_RESOLVED = "approval_resolved"
     HUMAN_REQUESTED = "human_requested"
+    HUMAN_INPUT_RESOLVED = "human_input_resolved"
     BUDGET = "budget"
+    CHECKPOINT = "checkpoint"
     FINAL = "final"
     LOG = "log"
 

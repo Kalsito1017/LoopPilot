@@ -64,6 +64,7 @@ class LLMProvider(ABC):
         temperature: float | None = None,
         max_tokens: int | None = None,
         purpose: str = "generic",
+        model: str | None = None,
     ) -> LLMResponse:
         ...
 

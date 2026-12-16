@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint-type:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install Python dependencies
+        run: uv sync --frozen
+      - name: Ruff lint
+        run: uv run ruff check backend/app fixture_site tests
+      - name: Mypy type check
+        run: uv run mypy backend/app
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install Python dependencies
+        run: uv sync --frozen
+      - name: Install Chromium for Playwright
+        run: uv run playwright install --with-deps chromium
+      - name: Run tests
+        run: uv run pytest
+
+  postgres-migrations:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: looppilot
+          POSTGRES_PASSWORD: looppilot
+          POSTGRES_DB: looppilot_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U looppilot -d looppilot_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_POSTGRES_URL: postgresql+asyncpg://looppilot:looppilot@127.0.0.1:5432/looppilot_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install Python dependencies
+        run: uv sync --frozen
+      - name: SQLite migration upgrade and metadata check
+        working-directory: backend
+        env:
+          DATABASE_URL: sqlite+aiosqlite:////tmp/looppilot_ci.db
+        run: |
+          uv run --project .. alembic upgrade head
+          uv run --project .. alembic check
+      - name: PostgreSQL migration upgrade
+        working-directory: backend
+        env:
+          DATABASE_URL: ${{ env.TEST_POSTGRES_URL }}
+        run: uv run --project .. alembic upgrade head
+      - name: PostgreSQL integration test
+        run: uv run pytest tests/integration/test_postgres_integration.py -q
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image
+        run: docker build -t looppilot:ci .

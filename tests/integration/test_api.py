@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from fastapi.testclient import TestClient
-
 from app.main import create_app
+from fastapi.testclient import TestClient
 
 
 def make_client(settings):
@@ -20,6 +19,7 @@ def test_health_config_and_no_secret_leak(settings):
         assert data["database"] == "ok"
         assert data["llm_configured"] is True
         assert data["worker_enabled"] is False
+        assert data["auth_required"] is False
 
         config_resp = client.get("/api/config")
         assert config_resp.status_code == 200
@@ -113,8 +113,19 @@ def test_approvals_and_benchmarks_endpoints(settings):
         )
         assert resolve_missing.status_code == 404
 
+        human_requests = client.get("/api/human-requests").json()["items"]
+        assert human_requests == []
+        missing_human = client.post(
+            "/api/human-requests/hreq_missing/resolve", json={"guidance": "do something"}
+        )
+        assert missing_human.status_code == 404
+        blank_guidance = client.post(
+            "/api/human-requests/hreq_missing/resolve", json={"guidance": "   "}
+        )
+        assert blank_guidance.status_code == 422
+
         benchmarks = client.get("/api/benchmarks").json()["items"]
-        assert len(benchmarks) == 10
+        assert len(benchmarks) == 17
         assert all(item["start_url"].startswith(settings.fixture_base_url) for item in benchmarks)
 
         invalid_run = client.post(
@@ -126,6 +137,44 @@ def test_approvals_and_benchmarks_endpoints(settings):
         assert runs == []
         missing_run = client.get("/api/benchmarks/runs/bench_missing")
         assert missing_run.status_code == 404
+
+
+def test_optional_api_auth_and_security_headers(settings):
+    settings.api_auth_token = "test-secret-token"
+    with make_client(settings) as client:
+        # Health stays public and advertises auth requirement
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        assert health.json()["auth_required"] is True
+        headers = {k.lower(): v for k, v in health.headers.items()}
+        assert headers["x-content-type-options"] == "nosniff"
+        assert headers["x-frame-options"] == "DENY"
+        assert headers["referrer-policy"] == "no-referrer"
+        assert "permissions-policy" in headers
+        assert "default-src 'self'" in headers["content-security-policy"]
+
+        # Protected endpoints reject missing/wrong tokens
+        assert client.get("/api/config").status_code == 401
+        assert client.get("/api/tasks").status_code == 401
+        wrong = client.get("/api/config", headers={"Authorization": "Bearer wrong"})
+        assert wrong.status_code == 401
+        assert wrong.headers.get("www-authenticate") == "Bearer"
+
+        # Accepted via Bearer header, X-API-Key header, or query fallback (SSE support)
+        assert client.get(
+            "/api/config", headers={"Authorization": "Bearer test-secret-token"}
+        ).status_code == 200
+        assert client.get(
+            "/api/tasks", headers={"X-API-Key": "test-secret-token"}
+        ).status_code == 200
+        assert client.get("/api/config?api_key=test-secret-token").status_code == 200
+
+        created = client.post(
+            "/api/tasks",
+            headers={"Authorization": "Bearer test-secret-token"},
+            json={"objective": "Authenticated task"},
+        )
+        assert created.status_code == 201
 
 
 def test_artifact_traversal_blocked(settings):

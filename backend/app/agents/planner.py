@@ -30,6 +30,7 @@ class Planner:
         failure_context: str | None = None,
         purpose: str = "plan",
         on_usage: UsageCallback | None = None,
+        model: str | None = None,
     ) -> dict[str, Any]:
         revision = int(state.get("plan_revisions", 0))
         existing_plan = state.get("plan") if revision > 0 else None
@@ -48,6 +49,7 @@ class Planner:
             schema=PLANNER_SCHEMA,
             schema_name="submit_plan",
             purpose=purpose,
+            model=model,
         )
         if on_usage is not None:
             await on_usage(purpose, response)

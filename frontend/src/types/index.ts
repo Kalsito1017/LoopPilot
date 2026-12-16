@@ -48,14 +48,33 @@ export interface TaskMetrics {
 export interface Approval {
   id: string;
   task_id: string;
+  kind: "action" | "plan" | string;
   action: {
     reasoning?: string;
     action?: Record<string, unknown>;
     expected_outcome?: Record<string, unknown> | null;
+    plan?: {
+      steps?: Array<{ index: number; description: string }>;
+      revision?: number;
+    };
+    criteria?: Array<Record<string, unknown>>;
+    analysis?: string;
+    error?: string;
   };
   reason: string;
   status: "PENDING" | "APPROVED" | "REJECTED";
   resolution_note: string | null;
+  created_at: string | null;
+  resolved_at: string | null;
+}
+
+export interface HumanInputRequest {
+  id: string;
+  task_id: string;
+  reason: string;
+  context: Record<string, any>;
+  status: "PENDING" | "RESOLVED" | "CANCELLED";
+  guidance: string | null;
   created_at: string | null;
   resolved_at: string | null;
 }
@@ -79,6 +98,8 @@ export interface TaskDetail extends TaskSummary {
   metrics: TaskMetrics;
   approvals: Approval[];
   pending_approval: Approval | null;
+  human_requests: HumanInputRequest[];
+  pending_human_request: HumanInputRequest | null;
   usage: {
     prompt_tokens?: number;
     completion_tokens?: number;
@@ -99,6 +120,18 @@ export interface TaskEvent {
   created_at: string | null;
 }
 
+export interface HealthInfo {
+  status: string;
+  app: string;
+  environment: string;
+  database: string;
+  provider: string | null;
+  model: string;
+  llm_configured: boolean;
+  worker_enabled: boolean;
+  auth_required: boolean;
+}
+
 export interface ConfigInfo {
   app_name: string;
   environment: string;
@@ -110,6 +143,10 @@ export interface ConfigInfo {
     configured: boolean;
     input_cost_per_mtok: number;
     output_cost_per_mtok: number;
+    escalation_model: string | null;
+    escalation_enabled: boolean;
+    escalation_input_cost_per_mtok: number;
+    escalation_output_cost_per_mtok: number;
   };
   budgets: Record<string, number>;
   safety: {
@@ -148,6 +185,16 @@ export interface Metrics {
   total_completion_tokens: number;
   total_browser_actions: number;
   total_llm_calls: number;
+  model_usage?: Array<{
+    provider: string;
+    model: string;
+    calls: number;
+    error_calls: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    cost_usd: number;
+  }>;
   latest_benchmark: {
     id: string;
     name: string;
@@ -196,4 +243,28 @@ export interface BenchmarkRun {
   started_at: string | null;
   finished_at: string | null;
   results?: BenchmarkResult[];
+}
+
+export interface BenchmarkComparison {
+  run_ids: string[];
+  runs: BenchmarkRun[];
+  benchmarks: Record<
+    string,
+    {
+      name: string;
+      runs: Record<
+        string,
+        {
+          trials: number;
+          passed: number;
+          success_rate: number;
+          success_rate_ci95?: [number, number] | null;
+          avg_iterations?: number;
+          avg_cost_usd?: number;
+          avg_duration_ms?: number;
+          failure_categories?: Record<string, number>;
+        }
+      >;
+    }
+  >;
 }

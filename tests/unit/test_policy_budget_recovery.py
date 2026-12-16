@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
-
 from app.browser.policy import PolicyEngine
 from app.domain import FailureCategory, RecoveryStrategy, VerificationOutcome
 from app.execution.budget import BudgetConfig, budget_from_config, check_budget

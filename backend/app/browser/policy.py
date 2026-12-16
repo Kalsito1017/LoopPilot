@@ -112,6 +112,12 @@ class PolicyEngine:
                             f"'{matched}' and requires explicit human authorization."
                         ),
                     )
+                if self.approval_required_enabled and action.get("dialog_action") == "accept":
+                    return PolicyDecision(
+                        allowed=True,
+                        requires_approval=True,
+                        reason="Accepting a JavaScript dialog requires explicit human authorization.",
+                    )
             if action_type == ActionType.FILL:
                 input_type = (element.get("input_type") or "text").lower()
                 field_name = str(element.get("name", "")).lower()
@@ -127,6 +133,18 @@ class PolicyEngine:
                         requires_approval=True,
                         reason=f"Filling sensitive field '{element.get('name', '')}' requires explicit human authorization.",
                     )
+            return PolicyDecision(allowed=True)
+
+        if action_type == ActionType.UPLOAD:
+            if self.approval_required_enabled:
+                return PolicyDecision(
+                    allowed=True,
+                    requires_approval=True,
+                    reason="Uploading a file requires explicit human authorization.",
+                )
+            return PolicyDecision(allowed=True)
+
+        if action_type in {ActionType.SWITCH_TAB, ActionType.CLOSE_TAB}:
             return PolicyDecision(allowed=True)
 
         if action_type in {ActionType.SCROLL, ActionType.WAIT, ActionType.SAVE_RESULTS, ActionType.FINISH, ActionType.REQUEST_HUMAN}:

@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database.models import Task
+from app.database.models import LLMCall, Task
 from app.domain import TaskStatus
 
 
@@ -84,6 +84,36 @@ async def aggregate_metrics(session: AsyncSession) -> dict[str, Any]:
     first_attempts = sum(1 for m in task_metrics if m["first_attempt_success"])
     durations = [m["duration_ms"] for m in completed_metrics]
 
+    llm_rows = (await session.execute(select(LLMCall))).scalars().all()
+    model_usage_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for call in llm_rows:
+        key = (call.provider or "", call.model or "")
+        entry = model_usage_map.setdefault(
+            key,
+            {
+                "provider": call.provider or "",
+                "model": call.model or "",
+                "calls": 0,
+                "error_calls": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cost_usd": 0.0,
+            },
+        )
+        entry["calls"] += 1
+        if call.status != "success":
+            entry["error_calls"] += 1
+        entry["prompt_tokens"] += int(call.prompt_tokens or 0)
+        entry["completion_tokens"] += int(call.completion_tokens or 0)
+        entry["total_tokens"] += int(call.total_tokens or 0)
+        entry["cost_usd"] += float(call.cost_usd or 0.0)
+    model_usage = sorted(
+        model_usage_map.values(), key=lambda item: (item["cost_usd"], item["total_tokens"]), reverse=True
+    )
+    for entry in model_usage:
+        entry["cost_usd"] = round(entry["cost_usd"], 8)
+
     return {
         "total_tasks": total,
         "status_counts": counts,
@@ -117,4 +147,5 @@ async def aggregate_metrics(session: AsyncSession) -> dict[str, Any]:
         "total_completion_tokens": sum(m["completion_tokens"] for m in task_metrics),
         "total_browser_actions": sum(m["browser_actions"] for m in task_metrics),
         "total_llm_calls": sum(m["llm_calls"] for m in task_metrics),
+        "model_usage": model_usage,
     }

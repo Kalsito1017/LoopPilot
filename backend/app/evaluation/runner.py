@@ -14,14 +14,15 @@ from app.browser.controller import BrowserManager
 from app.config.logging import get_logger
 from app.database.models import BenchmarkResult, BenchmarkRun, Task
 from app.database.session import session_scope
-from app.domain import EventType, TaskStatus
+from app.domain import TaskStatus
 from app.evaluation.definitions import (
     BENCHMARKS,
     judge_benchmark_result,
     list_benchmarks,
     resolve_start_url,
 )
-from app.execution.events import EventBus, add_event, serialize_event
+from app.evaluation.stats import summarize_results
+from app.execution.events import EventBus
 from app.execution.metrics import compute_task_metrics
 from app.execution.task_manager import TaskManager
 from app.models.provider import LLMProvider
@@ -96,10 +97,11 @@ class BenchmarkRunner:
             await session.commit()
 
         definitions = [b for b in list_benchmarks() if b["id"] in set(benchmark_ids)]
+        budget_overrides = copy.deepcopy(config.get("budget_overrides") or {})
         for definition in definitions:
             for trial in range(1, trials + 1):
                 try:
-                    await self._run_single(run_id, definition, trial)
+                    await self._run_single(run_id, definition, trial, budget_overrides)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
@@ -129,54 +131,24 @@ class BenchmarkRunner:
             run = await session.get(BenchmarkRun, run_id)
             if run is None:
                 return
-            total = len(results)
-            passed = sum(1 for r in results if r.success)
-            completed_results = [r for r in results if r.success]
-            per_benchmark: dict[str, dict[str, Any]] = {}
-            for r in results:
-                entry = per_benchmark.setdefault(
-                    r.benchmark_id, {"trials": 0, "passed": 0, "success_rate": 0.0}
-                )
-                entry["trials"] += 1
-                if r.success:
-                    entry["passed"] += 1
-            for entry in per_benchmark.values():
-                entry["success_rate"] = round(entry["passed"] / entry["trials"], 4) if entry["trials"] else 0.0
-            summary = {
-                "total_trials": total,
-                "passed": passed,
-                "failed": total - passed,
-                "success_rate": round(passed / total, 4) if total else 0.0,
-                "avg_iterations": round(
-                    sum(r.iterations for r in results) / total, 2
-                ) if total else 0.0,
-                "avg_cost_usd": round(
-                    sum(r.cost_usd for r in results) / total, 6
-                ) if total else 0.0,
-                "cost_per_successful_task_usd": round(
-                    sum(r.cost_usd for r in results) / passed, 6
-                ) if passed else 0.0,
-                "avg_duration_ms": round(
-                    sum(r.duration_ms for r in results) / total, 1
-                ) if total else 0.0,
-                "total_cost_usd": round(sum(r.cost_usd for r in results), 6),
-                "total_tokens": sum(r.total_tokens for r in results),
-                "recovery_attempts_total": sum(r.recovery_attempts for r in results),
-                "per_benchmark": per_benchmark,
-                "model": {
-                    "provider": self.provider.name,
-                    "model": self.provider.model,
-                },
-                "completed_successes": len(completed_results),
+            summary = summarize_results(list(results))
+            summary["model"] = {
+                "provider": self.provider.name,
+                "model": self.provider.model,
+                "escalation_model": self.settings.escalation_model or None,
             }
             run.summary = summary
             run.status = "COMPLETED"
             run.finished_at = datetime.now(timezone.utc)
             await session.commit()
 
-    async def _create_benchmark_task(self, definition: dict[str, Any]) -> str:
+    async def _create_benchmark_task(
+        self, definition: dict[str, Any], budget_overrides: dict[str, Any] | None = None
+    ) -> str:
         start_url = resolve_start_url(definition, self.settings.fixture_base_url)
         config = copy.deepcopy(definition.get("budget_overrides") or {})
+        if budget_overrides:
+            config.update(copy.deepcopy(budget_overrides))
         async with session_scope() as session:
             manager = TaskManager(session, self.settings, self.event_bus)
             task = await manager.create_task(
@@ -188,8 +160,14 @@ class BenchmarkRunner:
             )
             return task.id
 
-    async def _run_single(self, run_id: str, definition: dict[str, Any], trial: int) -> None:
-        task_id = await self._create_benchmark_task(definition)
+    async def _run_single(
+        self,
+        run_id: str,
+        definition: dict[str, Any],
+        trial: int,
+        budget_overrides: dict[str, Any] | None = None,
+    ) -> None:
+        task_id = await self._create_benchmark_task(definition, budget_overrides)
         if self.worker is not None:
             self.worker.enqueue(task_id)
             await self._wait_for_task(task_id, definition)

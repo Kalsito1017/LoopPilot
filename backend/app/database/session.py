@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from sqlalchemy import event, text
+from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -66,6 +66,30 @@ async def create_all() -> None:
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_ensure_legacy_columns_sync)
+
+
+def _ensure_legacy_columns_sync(connection) -> None:  # type: ignore[no-untyped-def]
+    """Best-effort in-place column upgrades for databases created before Alembic migrations."""
+    inspector = inspect(connection)
+    tables = set(inspector.get_table_names())
+    if "tasks" in tables:
+        columns = {col["name"] for col in inspector.get_columns("tasks")}
+        for name, ddl in (
+            ("claimed_by", "VARCHAR(128)"),
+            ("heartbeat_at", "TIMESTAMP"),
+            ("lease_expires_at", "TIMESTAMP"),
+        ):
+            if name not in columns:
+                connection.execute(text(f"ALTER TABLE tasks ADD COLUMN {name} {ddl}"))
+    if "approval_requests" in tables:
+        columns = {col["name"] for col in inspector.get_columns("approval_requests")}
+        if "kind" not in columns:
+            connection.execute(
+                text(
+                    "ALTER TABLE approval_requests ADD COLUMN kind VARCHAR(32) NOT NULL DEFAULT 'action'"
+                )
+            )
 
 
 async def drop_all() -> None:

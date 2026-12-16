@@ -10,7 +10,7 @@ from typing import Any, Callable
 from app.domain import FailureCategory
 from app.models.provider import LLMError, LLMProvider, LLMResponse, LLMUsage
 
-_ELEMENT_RE = re.compile(r'^\s*\[(e\d+)\]\s+(\S+)\s+"([^"]*)"', re.MULTILINE)
+_ELEMENT_RE = re.compile(r'^\s*\[((?:f\d+_)?e\d+)\]\s+(\S+)\s+"([^"]*)"', re.MULTILINE)
 
 
 class ScriptedProvider(LLMProvider):
@@ -21,6 +21,7 @@ class ScriptedProvider(LLMProvider):
         self.script = list(script)
         self.calls: list[list[dict[str, Any]]] = []
         self.purposes: list[str] = []
+        self.models: list[str] = []
 
     async def complete(
         self,
@@ -33,9 +34,12 @@ class ScriptedProvider(LLMProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         purpose: str = "generic",
+        model: str | None = None,
     ) -> LLMResponse:
         self.calls.append(messages)
         self.purposes.append(purpose)
+        active_model = model or self.model
+        self.models.append(active_model)
         if not self.script:
             raise LLMError(
                 f"ScriptedProvider exhausted at call {len(self.calls)} ({purpose})",
@@ -59,7 +63,7 @@ class ScriptedProvider(LLMProvider):
             content=json.dumps(data),
             structured=data,
             usage=usage,
-            model=self.model,
+            model=active_model,
             provider=self.name,
             latency_ms=5,
         )

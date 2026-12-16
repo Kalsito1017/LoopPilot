@@ -32,6 +32,8 @@ def initial_state(*, start_url: str | None = None) -> dict[str, Any]:
         "verification_passed": 0,
         "last_known_good_url": start_url,
         "saved_results": [],
+        "downloads": [],
+        "dialogs": [],
         "extracted": {},
         "usage": {
             "prompt_tokens": 0,
@@ -44,8 +46,16 @@ def initial_state(*, start_url: str | None = None) -> dict[str, Any]:
         "needs_replan": False,
         "pending_approval": None,
         "approved_action": None,
+        "approved_approval_id": None,
         "approval_history": [],
+        "pending_human_request": None,
+        "human_guidance": [],
         "rejection_context": None,
+        "plan_approved_revision": None,
+        "step_executed_since_resume": False,
+        "step_pause": None,
+        "manual_pause": False,
+        "pause_requested": False,
         "final_result": None,
     }
 
@@ -65,7 +75,17 @@ def normalize_state(raw: dict[str, Any] | None, *, start_url: str | None = None)
     for key in ("prompt_tokens", "completion_tokens", "total_tokens", "llm_calls"):
         state["usage"].setdefault(key, 0)
     state["usage"].setdefault("cost_usd", 0.0)
-    for key in ("recent_actions", "verifications", "failures", "saved_results", "approval_history", "completed_steps"):
+    for key in (
+        "recent_actions",
+        "verifications",
+        "failures",
+        "saved_results",
+        "downloads",
+        "dialogs",
+        "approval_history",
+        "human_guidance",
+        "completed_steps",
+    ):
         if not isinstance(state.get(key), list):
             state[key] = []
     for key in ("retry_counts", "extracted", "browser"):

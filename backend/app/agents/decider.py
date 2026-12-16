@@ -43,7 +43,33 @@ def validate_action(raw: Any) -> dict[str, Any]:
             if not isinstance(key, str):
                 raise AgentOutputError("press 'key' must be a string")
             action["key"] = key
+        dialog_action = raw.get("dialog_action")
+        if dialog_action is not None:
+            if dialog_action not in {"accept", "dismiss"}:
+                raise AgentOutputError("dialog_action must be 'accept' or 'dismiss'")
+            action["dialog_action"] = dialog_action
+            prompt_text = raw.get("dialog_prompt_text")
+            if prompt_text is not None:
+                action["dialog_prompt_text"] = str(prompt_text)
         return action
+
+    if kind == ActionType.UPLOAD:
+        ref = raw.get("ref")
+        filename = raw.get("filename")
+        if not isinstance(ref, str) or not ref.strip():
+            raise AgentOutputError("upload requires a non-empty 'ref'")
+        if not isinstance(filename, str) or not filename.strip():
+            raise AgentOutputError("upload requires a non-empty 'filename'")
+        return {"type": kind, "ref": ref.strip(), "filename": filename.strip()}
+
+    if kind == ActionType.SWITCH_TAB:
+        index = raw.get("index")
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise AgentOutputError("switch_tab requires a non-negative integer 'index'")
+        return {"type": kind, "index": index}
+
+    if kind == ActionType.CLOSE_TAB:
+        return {"type": kind}
 
     if kind in {ActionType.FILL, ActionType.SELECT}:
         ref = raw.get("ref")
@@ -151,8 +177,10 @@ class DecisionMaker:
         observation: dict[str, Any],
         state: dict[str, Any],
         criteria: list[dict[str, Any]],
+        previous_observation: dict[str, Any] | None = None,
         on_usage: UsageCallback | None = None,
         purpose: str = "decide",
+        model: str | None = None,
     ) -> dict[str, Any]:
         messages = build_decision_messages(
             objective=objective,
@@ -163,12 +191,14 @@ class DecisionMaker:
             max_observation_chars=self.settings.max_observation_chars,
             max_history_items=self.settings.max_history_items,
             max_saved_results=self.settings.max_saved_results_in_prompt,
+            previous_observation=previous_observation,
         )
         response = await self.provider.complete(
             messages,
             schema=DECISION_SCHEMA,
             schema_name="submit_decision",
             purpose=purpose,
+            model=model,
         )
         if on_usage is not None:
             await on_usage(purpose, response)

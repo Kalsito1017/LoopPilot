@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 
 import pytest
-from sqlalchemy import select
-
 from app.database.models import BenchmarkResult, BenchmarkRun, Task
 from app.database.session import session_scope
-from app.evaluation.definitions import BENCHMARKS, get_benchmark
+from app.evaluation.definitions import get_benchmark
 from app.evaluation.runner import BenchmarkRunner
 from app.execution.task_manager import TaskManager
 from app.execution.worker import TaskWorker
+from sqlalchemy import select
+
 from tests.helpers import ScriptedProvider, decision_response, dynamic, find_ref, plan_response
 
 

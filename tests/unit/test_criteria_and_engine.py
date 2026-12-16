@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-
 from app.domain import VerificationOutcome
 from app.verification.criteria import (
     CriteriaValidationError,

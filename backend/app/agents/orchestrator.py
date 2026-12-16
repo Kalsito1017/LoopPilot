@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -23,15 +22,17 @@ from app.agents.planner import Planner
 from app.agents.state import action_summary, normalize_state, public_action
 from app.browser.controller import ActionExecutionError, BrowserManager
 from app.browser.policy import PolicyEngine
+from app.config.crypto import decrypt_payload, encrypt_payload
 from app.config.logging import get_logger
 from app.config.redaction import redact_text, redact_value
-from app.database.models import ApprovalRequest, LLMCall, Task, new_id, now_utc
+from app.database.models import ApprovalRequest, HumanInputRequest, LLMCall, Task, new_id, now_utc
 from app.domain import (
     BROWSER_ACTION_TYPES,
     ActionType,
     ApprovalStatus,
     EventType,
     FailureCategory,
+    HumanRequestStatus,
     RecoveryStrategy,
     TaskStatus,
     VerificationOutcome,
@@ -39,7 +40,8 @@ from app.domain import (
 from app.execution.budget import BudgetConfig, budget_from_config, check_budget
 from app.execution.events import EventBus, add_event, serialize_event
 from app.models.provider import LLMError, LLMProvider, LLMResponse
-from app.verification.engine import VerificationEngine, VerificationReport
+from app.models.routing import select_model
+from app.verification.engine import VerificationEngine
 from app.verification.recovery import RecoveryEngine, action_fingerprint
 
 logger = get_logger(__name__)
@@ -136,6 +138,8 @@ class Orchestrator:
             "title": obs.get("title", ""),
             "headings": obs.get("headings") or [],
             "elements": obs.get("elements") or [],
+            "frames": obs.get("frames") or [],
+            "tabs": obs.get("tabs") or [],
             "text_excerpt": (obs.get("text") or "")[:max_text],
             "screenshot_path": obs.get("screenshot_path"),
             "captured_at": obs.get("captured_at"),
@@ -152,13 +156,15 @@ class Orchestrator:
             "screenshot_path": obs.get("screenshot_path"),
         }
 
-    async def _record_llm_error(self, task: Task, purpose: str, error: LLMError) -> None:
+    async def _record_llm_error(
+        self, task: Task, purpose: str, error: LLMError, *, model: str | None = None
+    ) -> None:
         self.session.add(
             LLMCall(
                 task_id=task.id,
                 purpose=purpose,
                 provider=self.provider.name,
-                model=self.provider.model,
+                model=model or self.provider.model,
                 status="error",
                 error=redact_text(error.message)[:1000],
                 latency_ms=error.latency_ms,
@@ -202,6 +208,9 @@ class Orchestrator:
         task.status = str(TaskStatus.FAILED)
         task.error = final_message
         task.failure_category = str(category)
+        task.claimed_by = None
+        task.heartbeat_at = None
+        task.lease_expires_at = None
         task.completed_at = self._now()
         state["final_result"] = {
             "status": str(TaskStatus.FAILED),
@@ -275,7 +284,12 @@ class Orchestrator:
             },
         )
 
-        decision = self.recovery_engine.decide(
+        if self.recovery_engine is None:
+            self.recovery_engine = RecoveryEngine(
+                retry_base_delay_seconds=self.settings.retry_base_delay_seconds
+            )
+        recovery_engine = self.recovery_engine
+        decision = recovery_engine.decide(
             failure_category=category_enum,
             outcome=outcome_enum,
             action_key=action_key,
@@ -339,8 +353,9 @@ class Orchestrator:
             recovery_data["reset_ok"] = reset_ok
             if reset_error:
                 recovery_data["reset_error"] = reset_error
-            if int(state.get("plan_revisions", 0)) < self.recovery_engine.max_plan_revisions:
+            if int(state.get("plan_revisions", 0)) < recovery_engine.max_plan_revisions:
                 state["needs_replan"] = True
+            state["needs_fresh_observation"] = True
             await self._commit(
                 task,
                 state,
@@ -401,13 +416,28 @@ class Orchestrator:
         if kind == ActionType.NAVIGATE:
             return await controller.goto(action["url"])
         if kind == ActionType.CLICK:
-            return await controller.click(action["ref"])
+            return await controller.click(
+                action["ref"],
+                dialog_action=action.get("dialog_action"),
+                dialog_prompt_text=action.get("dialog_prompt_text"),
+            )
         if kind == ActionType.FILL:
             return await controller.fill(action["ref"], action["value"])
         if kind == ActionType.SELECT:
             return await controller.select(action["ref"], action["value"])
         if kind == ActionType.PRESS:
-            return await controller.press(action["ref"], action.get("key", "Enter"))
+            return await controller.press(
+                action["ref"],
+                action.get("key", "Enter"),
+                dialog_action=action.get("dialog_action"),
+                dialog_prompt_text=action.get("dialog_prompt_text"),
+            )
+        if kind == ActionType.UPLOAD:
+            return await controller.upload(action["ref"], action["filename"])
+        if kind == ActionType.SWITCH_TAB:
+            return await controller.switch_tab(int(action["index"]))
+        if kind == ActionType.CLOSE_TAB:
+            return await controller.close_tab()
         if kind == ActionType.SCROLL:
             return await controller.scroll(action.get("direction", "down"), action.get("amount", 600))
         if kind == ActionType.WAIT:
@@ -439,6 +469,10 @@ class Orchestrator:
     ) -> None:
         task.status = str(status)
         task.updated_at = self._now()
+        if status in {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}:
+            task.claimed_by = None
+            task.heartbeat_at = None
+            task.lease_expires_at = None
         if result is not None:
             task.result = result
         if error is not None:
@@ -566,6 +600,8 @@ class Orchestrator:
                     },
                 )
 
+            last_iteration_observation: dict[str, Any] | None = None
+            cached_post_observation: dict[str, Any] | None = None
             while True:
                 await self.session.refresh(task)
                 if task.status == str(TaskStatus.CANCELLED):
@@ -611,34 +647,101 @@ class Orchestrator:
                     )
                     return
 
+                now_pause = self._now()
+                if state.get("pause_requested"):
+                    state["pause_requested"] = False
+                    state["manual_pause"] = True
+                    state["paused_at"] = now_pause.isoformat()
+                    state["checkpoint"] = {
+                        "type": "manual",
+                        "iteration": int(state.get("iterations", 0)),
+                    }
+                    task.status = str(TaskStatus.NEEDS_HUMAN)
+                    task.error = "Paused by operator"
+                    await self._commit(
+                        task,
+                        state,
+                        event_type=EventType.CHECKPOINT,
+                        iteration=int(state.get("iterations", 0)),
+                        message="Task paused by operator",
+                        data={
+                            "status": str(TaskStatus.NEEDS_HUMAN),
+                            "reason": "manual_pause",
+                            "iteration": int(state.get("iterations", 0)),
+                        },
+                    )
+                    keep_browser_open = True
+                    return
+
+                step_mode = bool((task.config or {}).get("step_mode"))
+                if step_mode and state.get("step_executed_since_resume"):
+                    iteration_done = int(state.get("iterations", 0))
+                    state["step_pause"] = {
+                        "type": "step",
+                        "iteration": iteration_done,
+                        "completed_steps": list(state.get("completed_steps") or []),
+                        "next_iteration": iteration_done + 1,
+                    }
+                    state["paused_at"] = now_pause.isoformat()
+                    state["step_executed_since_resume"] = False
+                    task.status = str(TaskStatus.NEEDS_HUMAN)
+                    task.error = f"Paused (step-through) after iteration {iteration_done}"
+                    await self._commit(
+                        task,
+                        state,
+                        event_type=EventType.CHECKPOINT,
+                        iteration=iteration_done,
+                        message=f"Step-through checkpoint after iteration {iteration_done}",
+                        data={
+                            "status": str(TaskStatus.NEEDS_HUMAN),
+                            "reason": "step_mode",
+                            "iteration": iteration_done,
+                            "completed_steps": state["step_pause"]["completed_steps"],
+                            "next_iteration": iteration_done + 1,
+                        },
+                    )
+                    keep_browser_open = True
+                    return
+
                 iteration = int(state.get("iterations", 0)) + 1
                 state["iterations"] = iteration
+                if step_mode:
+                    state["step_executed_since_resume"] = True
 
                 # --- 1. Observe -------------------------------------------------
-                try:
-                    observation = await controller.observe(iteration)
-                except Exception as exc:  # noqa: BLE001
-                    observe_category = (
-                        exc.category if isinstance(exc, ActionExecutionError) else FailureCategory.BROWSER_ERROR
-                    )
-                    result = await self._handle_failure(
-                        task=task,
-                        state=state,
-                        controller=controller,
-                        iteration=iteration,
-                        category=observe_category,
-                        outcome=(
-                            VerificationOutcome.PERMANENT_FAILURE
-                            if observe_category == FailureCategory.SAFETY_VIOLATION
-                            else VerificationOutcome.RETRYABLE_FAILURE
-                        ),
-                        message=f"Observation failed: {exc}",
-                        action_key="observe",
-                    )
-                    if result == "continue":
-                        continue
-                    keep_browser_open = False
-                    return
+                if state.pop("needs_fresh_observation", False):
+                    cached_post_observation = None
+                previous_observation = last_iteration_observation
+                if cached_post_observation is not None:
+                    # Reuse the verified post-action observation from the previous iteration.
+                    observation = cached_post_observation
+                    cached_post_observation = None
+                else:
+                    try:
+                        observation = await controller.observe(iteration)
+                    except Exception as exc:  # noqa: BLE001
+                        observe_category = (
+                            exc.category if isinstance(exc, ActionExecutionError) else FailureCategory.BROWSER_ERROR
+                        )
+                        result = await self._handle_failure(
+                            task=task,
+                            state=state,
+                            controller=controller,
+                            iteration=iteration,
+                            category=observe_category,
+                            outcome=(
+                                VerificationOutcome.PERMANENT_FAILURE
+                                if observe_category == FailureCategory.SAFETY_VIOLATION
+                                else VerificationOutcome.RETRYABLE_FAILURE
+                            ),
+                            message=f"Observation failed: {exc}",
+                            action_key="observe",
+                        )
+                        if result == "continue":
+                            continue
+                        keep_browser_open = False
+                        return
+                last_iteration_observation = observation
 
                 state["browser"] = {
                     "url": observation.get("url", ""),
@@ -666,6 +769,12 @@ class Orchestrator:
                         data={"status": str(TaskStatus.PLANNING), "revision": int(state.get("plan_revisions", 0))},
                     )
                     failure_context_parts: list[str] = []
+                    human_guidance = state.get("human_guidance") or []
+                    if human_guidance:
+                        failure_context_parts.append(
+                            "Human guidance provided while the task was paused (authoritative instruction): "
+                            + _json_preview(human_guidance[-1], 1500)
+                        )
                     if state.get("rejection_context"):
                         rejection = state["rejection_context"]
                         failure_context_parts.append(
@@ -678,6 +787,13 @@ class Orchestrator:
                             "Recent failure(s): " + _json_preview(last_failures, 1800)
                         )
                     failure_context = "\n".join(failure_context_parts) or None
+                    plan_purpose = "replan" if was_replan else "plan"
+                    plan_selection = select_model(
+                        plan_purpose,
+                        state=state,
+                        default_model=self.provider.model,
+                        escalation_model=self.settings.llm_escalation_model,
+                    )
                     try:
                         plan_result = await self.planner.create_plan(
                             objective=task.objective,
@@ -686,11 +802,12 @@ class Orchestrator:
                             state=state,
                             provided_criteria=list(task.success_criteria or []) or None,
                             failure_context=failure_context,
-                            purpose="replan" if was_replan else "plan",
+                            purpose=plan_purpose,
                             on_usage=self._usage_callback(task, state),
+                            model=plan_selection.model,
                         )
                     except LLMError as exc:
-                        await self._record_llm_error(task, "plan", exc)
+                        await self._record_llm_error(task, "plan", exc, model=plan_selection.model)
                         outcome = (
                             VerificationOutcome.PERMANENT_FAILURE
                             if not exc.retryable and exc.category == FailureCategory.MODEL_ERROR
@@ -750,12 +867,113 @@ class Orchestrator:
                             "steps": plan["steps"],
                             "success_criteria": criteria,
                             "revision": revision,
+                            "model": plan_selection.model,
+                            "tier": plan_selection.tier,
                         },
                     )
 
+                    require_plan_approval = bool((task.config or {}).get("require_plan_approval"))
+                    if require_plan_approval and state.get("plan_approved_revision") != revision:
+                        plan_approval = ApprovalRequest(
+                            id=new_id("appr"),
+                            task_id=task.id,
+                            kind="plan",
+                            action=encrypt_payload(
+                                {
+                                    "analysis": plan_result.get("analysis", ""),
+                                    "plan": copy.deepcopy(plan),
+                                    "criteria": copy.deepcopy(criteria),
+                                },
+                                self.settings.app_encryption_key,
+                            ),
+                            reason="Plan approval required before execution.",
+                            status=str(ApprovalStatus.PENDING),
+                        )
+                        self.session.add(plan_approval)
+                        await self.session.flush()
+                        state["pending_approval"] = {
+                            "id": plan_approval.id,
+                            "reason": plan_approval.reason,
+                            "kind": "plan",
+                        }
+                        state["paused_at"] = self._now().isoformat()
+                        task.status = str(TaskStatus.NEEDS_HUMAN)
+                        task.error = "Plan approval required"
+                        await self._commit(
+                            task,
+                            state,
+                            event_type=EventType.APPROVAL_REQUESTED,
+                            iteration=iteration,
+                            message="Plan approval required before execution",
+                            data={
+                                "approval_id": plan_approval.id,
+                                "kind": "plan",
+                                "reason": plan_approval.reason,
+                                "plan": plan,
+                                "criteria": criteria,
+                                "analysis": plan_result.get("analysis", ""),
+                            },
+                        )
+                        await self._commit(
+                            task,
+                            state,
+                            event_type=EventType.STATUS,
+                            iteration=iteration,
+                            message="Awaiting human plan approval",
+                            data={
+                                "status": str(TaskStatus.NEEDS_HUMAN),
+                                "approval_id": plan_approval.id,
+                                "reason": "plan_approval_required",
+                            },
+                        )
+                        keep_browser_open = True
+                        return
+
                 # --- 3. Decide next action -------------------------------------
                 from_approval = False
-                approved_payload = state.get("approved_action")
+                decision_selection = None
+                approved_payload = None
+                approved_approval_id = state.get("approved_approval_id")
+                if approved_approval_id:
+                    state["approved_approval_id"] = None
+                    approval = await self.session.get(ApprovalRequest, approved_approval_id)
+                    if approval is not None and approval.status == str(ApprovalStatus.APPROVED):
+                        try:
+                            approved_payload = decrypt_payload(
+                                approval.action, self.settings.app_encryption_key
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            result = await self._handle_failure(
+                                task=task,
+                                state=state,
+                                controller=controller,
+                                iteration=iteration,
+                                category=FailureCategory.INTERNAL_ERROR,
+                                outcome=VerificationOutcome.NEEDS_HUMAN,
+                                message=f"Could not decrypt approved action: {exc}",
+                                action_key="decision",
+                            )
+                            if result == "continue":
+                                continue
+                            keep_browser_open = False
+                            return
+                    else:
+                        result = await self._handle_failure(
+                            task=task,
+                            state=state,
+                            controller=controller,
+                            iteration=iteration,
+                            category=FailureCategory.INVALID_ACTION,
+                            outcome=VerificationOutcome.RETRYABLE_FAILURE,
+                            message="Approved action record could not be loaded",
+                            action_key="decision",
+                        )
+                        if result == "continue":
+                            continue
+                        keep_browser_open = False
+                        return
+                else:
+                    approved_payload = state.get("approved_action")
                 if approved_payload:
                     state["approved_action"] = None
                     try:
@@ -781,6 +999,12 @@ class Orchestrator:
                         keep_browser_open = False
                         return
                 else:
+                    decision_selection = select_model(
+                        "decide",
+                        state=state,
+                        default_model=self.provider.model,
+                        escalation_model=self.settings.llm_escalation_model,
+                    )
                     try:
                         decision = await self.decider.decide(
                             objective=task.objective,
@@ -788,10 +1012,12 @@ class Orchestrator:
                             observation=observation,
                             state=state,
                             criteria=list(task.success_criteria or state.get("success_criteria") or []),
+                            previous_observation=previous_observation,
                             on_usage=self._usage_callback(task, state),
+                            model=decision_selection.model,
                         )
                     except LLMError as exc:
-                        await self._record_llm_error(task, "decide", exc)
+                        await self._record_llm_error(task, "decide", exc, model=decision_selection.model)
                         result = await self._handle_failure(
                             task=task,
                             state=state,
@@ -839,6 +1065,8 @@ class Orchestrator:
                         "expected_outcome": expected_outcome,
                         "completed_step_indices": decision.get("completed_step_indices") or [],
                         "from_approval": from_approval,
+                        "model": decision_selection.model if decision_selection else None,
+                        "tier": decision_selection.tier if decision_selection else None,
                     },
                 )
 
@@ -870,11 +1098,14 @@ class Orchestrator:
                     approval = ApprovalRequest(
                         id=new_id("appr"),
                         task_id=task.id,
-                        action={
-                            "reasoning": decision.get("reasoning", ""),
-                            "action": copy.deepcopy(action),
-                            "expected_outcome": expected_outcome,
-                        },
+                        action=encrypt_payload(
+                            {
+                                "reasoning": decision.get("reasoning", ""),
+                                "action": copy.deepcopy(action),
+                                "expected_outcome": expected_outcome,
+                            },
+                            self.settings.app_encryption_key,
+                        ),
                         reason=policy_decision.reason,
                         status=str(ApprovalStatus.PENDING),
                     )
@@ -919,7 +1150,27 @@ class Orchestrator:
                 # --- 5. Explicit human request ---------------------------------
                 if action["type"] == ActionType.REQUEST_HUMAN:
                     reason = action["reason"]
+                    human_request = HumanInputRequest(
+                        id=new_id("hreq"),
+                        task_id=task.id,
+                        reason=reason,
+                        context={
+                            "observation": self._observation_summary(observation, max_text=1200),
+                            "browser": {
+                                "url": observation.get("url", ""),
+                                "title": observation.get("title", ""),
+                            },
+                        },
+                        status=str(HumanRequestStatus.PENDING),
+                    )
+                    self.session.add(human_request)
+                    await self.session.flush()
                     state["human_reason"] = reason
+                    state["pending_human_request"] = {
+                        "id": human_request.id,
+                        "reason": reason,
+                    }
+                    state["paused_at"] = self._now().isoformat()
                     task.status = str(TaskStatus.NEEDS_HUMAN)
                     task.error = reason
                     task.failure_category = None
@@ -939,7 +1190,11 @@ class Orchestrator:
                         event_type=EventType.HUMAN_REQUESTED,
                         iteration=iteration,
                         message=reason,
-                        data={"reason": reason, "action": public_act},
+                        data={
+                            "reason": reason,
+                            "action": public_act,
+                            "request_id": human_request.id,
+                        },
                     )
                     await self._commit(
                         task,
@@ -947,9 +1202,13 @@ class Orchestrator:
                         event_type=EventType.STATUS,
                         iteration=iteration,
                         message="Human intervention requested",
-                        data={"status": str(TaskStatus.NEEDS_HUMAN), "reason": reason},
+                        data={
+                            "status": str(TaskStatus.NEEDS_HUMAN),
+                            "reason": reason,
+                            "request_id": human_request.id,
+                        },
                     )
-                    keep_browser_open = False
+                    keep_browser_open = True
                     return
 
                 # --- 6. Finish: verify task-level success criteria -------------
@@ -1093,6 +1352,14 @@ class Orchestrator:
 
                 if action["type"] in BROWSER_ACTION_TYPES:
                     state["browser_actions"] = int(state.get("browser_actions", 0)) + 1
+                if execution_result.get("dialogs"):
+                    dialogs = list(state.get("dialogs") or [])
+                    dialogs.extend(execution_result["dialogs"])
+                    state["dialogs"] = dialogs[-50:]
+                if execution_result.get("downloads"):
+                    downloads = list(state.get("downloads") or [])
+                    downloads.extend(execution_result["downloads"])
+                    state["downloads"] = downloads[-50:]
                 await self._commit(
                     task,
                     state,
@@ -1120,12 +1387,17 @@ class Orchestrator:
                     )
 
                 if post_observation.get("url"):
+                    # Reuse this fresh post-action observation at the start of the next iteration
+                    # instead of capturing the same page twice.
+                    cached_post_observation = post_observation
+
+                if post_observation.get("url"):
                     state["browser"] = {
                         "url": post_observation.get("url", ""),
                         "title": post_observation.get("title", ""),
                     }
 
-                report: VerificationReport = await self.verification.evaluate_action(
+                report = await self.verification.evaluate_action(
                     action=action,
                     expected_outcome=expected_outcome,
                     execution_result=execution_result,
@@ -1208,6 +1480,13 @@ class Orchestrator:
                 keep_browser_open = False
                 return
 
+        except asyncio.CancelledError:
+            try:
+                await self.session.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            keep_browser_open = False
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.exception("orchestrator_internal_error", extra={"task_id": task_id})
             try:

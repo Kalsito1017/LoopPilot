@@ -11,11 +11,11 @@ from app.evaluation.definitions import (
 )
 
 
-def test_ten_unique_benchmarks():
+def test_unique_benchmarks():
     benchmarks = list_benchmarks()
-    assert len(benchmarks) == 10
+    assert len(benchmarks) == 17
     ids = [b["id"] for b in benchmarks]
-    assert len(set(ids)) == 10
+    assert len(set(ids)) == 17
     for b in benchmarks:
         assert b["objective"]
         assert b["start_path"].startswith("/")

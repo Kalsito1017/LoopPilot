@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { artifactUrl, api, subscribeToTaskEvents } from "../services/api";
 import type { TaskDetail as TaskDetailType, TaskEvent } from "../types";
 import { JsonBlock } from "../components/JsonBlock";
@@ -77,7 +77,14 @@ export function TaskDetail({ taskId, onChanged }: { taskId: string; onChanged?: 
   const [loading, setLoading] = useState(true);
   const [approvalNote, setApprovalNote] = useState("");
   const [resolving, setResolving] = useState(false);
+  const [humanGuidance, setHumanGuidance] = useState("");
+  const [resumingHuman, setResumingHuman] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [editedPlanText, setEditedPlanText] = useState("");
+  const [editedCriteriaText, setEditedCriteriaText] = useState("");
+  const [editedActionText, setEditedActionText] = useState("");
+  const [pausing, setPausing] = useState(false);
+  const [resuming, setResuming] = useState(false);
   const refreshTimer = useRef<number | null>(null);
   const taskIdRef = useRef(taskId);
   taskIdRef.current = taskId;
@@ -116,6 +123,7 @@ export function TaskDetail({ taskId, onChanged }: { taskId: string; onChanged?: 
     setEvents([]);
     setError(null);
     setApprovalNote("");
+    setHumanGuidance("");
 
     const load = async () => {
       try {
@@ -186,13 +194,139 @@ export function TaskDetail({ taskId, onChanged }: { taskId: string; onChanged?: 
   const browserInfo = useMemo(() => extractBrowserInfo(task, events), [task, events]);
   const reversedEvents = useMemo(() => [...events].reverse(), [events]);
   const pendingApproval = task?.pending_approval || task?.approvals.find((a) => a.status === "PENDING") || null;
+  const pendingHuman =
+    task?.pending_human_request ||
+    task?.human_requests?.find((r) => r.status === "PENDING") ||
+    null;
+
+  useEffect(() => {
+    if (!pendingApproval) {
+      setEditedPlanText("");
+      setEditedCriteriaText("");
+      setEditedActionText("");
+      return;
+    }
+    const payload = pendingApproval.action || {};
+    if (pendingApproval.kind === "plan") {
+      const steps = payload.plan?.steps || [];
+      setEditedPlanText(steps.map((s) => s.description).join("\n"));
+      setEditedCriteriaText(JSON.stringify(payload.criteria || [], null, 2));
+      setEditedActionText("");
+    } else {
+      setEditedPlanText("");
+      setEditedCriteriaText("");
+      setEditedActionText(JSON.stringify(payload.action || {}, null, 2));
+    }
+  }, [pendingApproval?.id]);
+
+  const handlePause = async () => {
+    if (!task) return;
+    setPausing(true);
+    setError(null);
+    try {
+      await api.pauseTask(task.id);
+      await refreshTask(task.id);
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPausing(false);
+    }
+  };
+
+  const handleResume = async () => {
+    if (!task) return;
+    setResuming(true);
+    setError(null);
+    try {
+      await api.resumeTask(task.id);
+      await refreshTask(task.id);
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResuming(false);
+    }
+  };
+
+  const handleHumanGuidance = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!pendingHuman) return;
+    const guidance = humanGuidance.trim();
+    if (!guidance) {
+      setError("Please provide guidance before resuming the task.");
+      return;
+    }
+    setResumingHuman(true);
+    setError(null);
+    try {
+      await api.resolveHumanRequest(pendingHuman.id, guidance);
+      setHumanGuidance("");
+      await refreshTask(taskId);
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResumingHuman(false);
+    }
+  };
 
   const handleApproval = async (decision: "approve" | "reject") => {
     if (!pendingApproval) return;
-    setResolving(true);
     setError(null);
+    const edits: {
+      edited_plan?: string[] | null;
+      edited_criteria?: Array<Record<string, unknown>> | null;
+      edited_action?: Record<string, unknown> | null;
+    } = {};
+    if (decision === "approve") {
+      if (pendingApproval.kind === "plan") {
+        const lines = editedPlanText
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean);
+        if (lines.length === 0) {
+          setError("Plan must contain at least one step.");
+          return;
+        }
+        let parsedCriteria: unknown;
+        try {
+          parsedCriteria = JSON.parse(editedCriteriaText || "[]");
+        } catch {
+          setError("Edited success criteria must be valid JSON.");
+          return;
+        }
+        if (!Array.isArray(parsedCriteria)) {
+          setError("Edited success criteria must be a JSON array.");
+          return;
+        }
+        edits.edited_plan = lines;
+        edits.edited_criteria = parsedCriteria as Array<Record<string, unknown>>;
+      } else {
+        const original = JSON.stringify(pendingApproval.action?.action || {}, null, 2);
+        if (editedActionText.trim() && editedActionText.trim() !== original.trim()) {
+          try {
+            const parsed = JSON.parse(editedActionText);
+            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+              setError("Edited action must be a JSON object.");
+              return;
+            }
+            edits.edited_action = parsed as Record<string, unknown>;
+          } catch {
+            setError("Edited action must be valid JSON.");
+            return;
+          }
+        }
+      }
+    }
+    setResolving(true);
     try {
-      await api.resolveApproval(pendingApproval.id, decision, approvalNote || undefined);
+      await api.resolveApproval(
+        pendingApproval.id,
+        decision,
+        approvalNote || undefined,
+        decision === "approve" ? edits : undefined
+      );
       setApprovalNote("");
       await refreshTask(taskId);
       onChanged?.();
@@ -238,6 +372,14 @@ export function TaskDetail({ taskId, onChanged }: { taskId: string; onChanged?: 
   const extracted = task.result?.extracted || task.state?.extracted || {};
   const isActive = ACTIVE_STATUSES.has(task.status);
   const canCancel = !["COMPLETED", "FAILED", "CANCELLED"].includes(task.status);
+  const manualPaused = Boolean(task.state?.manual_pause);
+  const stepPaused = Boolean(task.state?.step_pause);
+  const resumablePause =
+    task.status === "NEEDS_HUMAN" &&
+    (manualPaused || stepPaused) &&
+    !pendingApproval &&
+    !pendingHuman;
+  const pauseRequested = Boolean(task.state?.pause_requested);
 
   return (
     <div className="space-y-4">
@@ -266,6 +408,20 @@ export function TaskDetail({ taskId, onChanged }: { taskId: string; onChanged?: 
                 live
               </span>
             )}
+            {isActive && (
+              <button
+                className="btn-ghost"
+                onClick={handlePause}
+                disabled={pausing || pauseRequested}
+              >
+                {pausing ? "Pausing…" : pauseRequested ? "Pause requested" : "Pause"}
+              </button>
+            )}
+            {resumablePause && (
+              <button className="btn-primary" onClick={handleResume} disabled={resuming}>
+                {resuming ? "Resuming…" : stepPaused ? "Continue one step" : "Resume task"}
+              </button>
+            )}
             {canCancel && (
               <button className="btn-danger" onClick={handleCancel} disabled={cancelling}>
                 {cancelling ? "Cancelling…" : "Cancel task"}
@@ -273,6 +429,13 @@ export function TaskDetail({ taskId, onChanged }: { taskId: string; onChanged?: 
             )}
           </div>
         </div>
+        {resumablePause && (
+          <div className="mt-3 rounded-lg border border-amber-800/60 bg-amber-950/20 px-3 py-2 text-xs text-amber-200">
+            {stepPaused
+              ? `Step-through checkpoint after iteration ${task.state?.step_pause?.iteration ?? metrics.iterations}. Click “Continue one step” to execute the next iteration.`
+              : "Task is paused by the operator. Click “Resume task” to continue execution."}
+          </div>
+        )}
         {error && (
           <div className="mt-3 rounded-lg border border-rose-800 bg-rose-950/40 px-3 py-2 text-xs text-rose-300">
             {error}
@@ -299,58 +462,202 @@ export function TaskDetail({ taskId, onChanged }: { taskId: string; onChanged?: 
       {pendingApproval && (
         <div className="card border-amber-700/60 bg-amber-950/20 p-5">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-amber-200">Human authorization required</h3>
+            <h3 className="text-sm font-semibold text-amber-200">
+              {pendingApproval.kind === "plan"
+                ? "Plan approval required"
+                : "Human authorization required"}
+            </h3>
             <StatusBadge status={pendingApproval.status} />
           </div>
           <p className="mt-2 text-sm text-amber-100/90">{pendingApproval.reason}</p>
-          <div className="mt-3 grid gap-3 lg:grid-cols-2">
-            <div>
-              <div className="panel-title mb-1">Proposed action</div>
-              <JsonBlock
-                value={
-                  pendingApproval.action?.action
-                    ? {
-                        reasoning: pendingApproval.action.reasoning,
-                        action: pendingApproval.action.action,
-                        expected_outcome: pendingApproval.action.expected_outcome,
-                      }
-                    : pendingApproval.action
-                }
-              />
-            </div>
-            <div className="flex flex-col justify-between gap-3">
+          {pendingApproval.kind === "plan" ? (
+            <div className="mt-3 grid gap-3 lg:grid-cols-2">
               <div>
+                <label className="label" htmlFor="edited-plan">
+                  Plan steps (one per line — edit before approving if needed)
+                </label>
+                <textarea
+                  id="edited-plan"
+                  className="input font-mono text-xs"
+                  rows={8}
+                  value={editedPlanText}
+                  onChange={(e) => setEditedPlanText(e.target.value)}
+                />
+                {pendingApproval.action?.analysis && (
+                  <p className="mt-2 text-xs text-slate-400">
+                    Planner analysis: {pendingApproval.action.analysis}
+                  </p>
+                )}
+              </div>
+              <div>
+                <label className="label" htmlFor="edited-criteria">
+                  Success criteria (JSON array — editable)
+                </label>
+                <textarea
+                  id="edited-criteria"
+                  className="input font-mono text-xs"
+                  rows={8}
+                  value={editedCriteriaText}
+                  onChange={(e) => setEditedCriteriaText(e.target.value)}
+                />
+              </div>
+              <div className="lg:col-span-2">
                 <label className="label" htmlFor="approval-note">
                   Resolution note (optional)
                 </label>
                 <textarea
                   id="approval-note"
                   className="input"
-                  rows={3}
+                  rows={2}
                   value={approvalNote}
                   onChange={(e) => setApprovalNote(e.target.value)}
-                  placeholder="Reason for approving or rejecting…"
+                  placeholder="Reason for approving or rejecting the plan…"
                 />
+                <div className="mt-2 flex gap-2">
+                  <button
+                    className="btn-success"
+                    disabled={resolving}
+                    onClick={() => handleApproval("approve")}
+                  >
+                    Approve plan & start
+                  </button>
+                  <button
+                    className="btn-danger"
+                    disabled={resolving}
+                    onClick={() => handleApproval("reject")}
+                  >
+                    Reject plan
+                  </button>
+                </div>
               </div>
-              <div className="flex gap-2">
-                <button
-                  className="btn-success flex-1"
-                  disabled={resolving}
-                  onClick={() => handleApproval("approve")}
-                >
-                  Approve action
-                </button>
-                <button
-                  className="btn-danger flex-1"
-                  disabled={resolving}
-                  onClick={() => handleApproval("reject")}
-                >
-                  Reject
+            </div>
+          ) : (
+            <div className="mt-3 grid gap-3 lg:grid-cols-2">
+              <div>
+                <div className="panel-title mb-1">Proposed action</div>
+                <JsonBlock
+                  value={
+                    pendingApproval.action?.action
+                      ? {
+                          reasoning: pendingApproval.action.reasoning,
+                          action: pendingApproval.action.action,
+                          expected_outcome: pendingApproval.action.expected_outcome,
+                        }
+                      : pendingApproval.action
+                  }
+                />
+                <label className="label mt-3" htmlFor="edited-action">
+                  Edit action JSON (optional — only fill value or navigate URL changes)
+                </label>
+                <textarea
+                  id="edited-action"
+                  className="input font-mono text-xs"
+                  rows={5}
+                  value={editedActionText}
+                  onChange={(e) => setEditedActionText(e.target.value)}
+                />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Masked sensitive values like “***REDACTED***” must be replaced with a real value if
+                  you edit them.
+                </p>
+              </div>
+              <div className="flex flex-col justify-between gap-3">
+                <div>
+                  <label className="label" htmlFor="approval-note">
+                    Resolution note (optional)
+                  </label>
+                  <textarea
+                    id="approval-note"
+                    className="input"
+                    rows={3}
+                    value={approvalNote}
+                    onChange={(e) => setApprovalNote(e.target.value)}
+                    placeholder="Reason for approving or rejecting…"
+                  />
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    className="btn-success flex-1"
+                    disabled={resolving}
+                    onClick={() => handleApproval("approve")}
+                  >
+                    Approve action
+                  </button>
+                  <button
+                    className="btn-danger flex-1"
+                    disabled={resolving}
+                    onClick={() => handleApproval("reject")}
+                  >
+                    Reject
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Pending human input */}
+      {pendingHuman && (
+        <form onSubmit={handleHumanGuidance} className="card border-sky-700/60 bg-sky-950/20 p-5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-sky-200">Human input requested</h3>
+            <StatusBadge status={pendingHuman.status} />
+          </div>
+          <p className="mt-2 text-sm text-sky-50/90">{pendingHuman.reason}</p>
+          {pendingHuman.context?.observation && (
+            <div className="mt-3 grid gap-3 lg:grid-cols-2">
+              <div>
+                <div className="panel-title mb-1">Page context</div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs text-slate-300">
+                  <div className="font-mono text-[11px] text-slate-400">
+                    {pendingHuman.context.observation.url || pendingHuman.context.browser?.url}
+                  </div>
+                  <div className="mt-1 text-slate-200">
+                    {pendingHuman.context.observation.title || pendingHuman.context.browser?.title}
+                  </div>
+                  <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap font-sans text-xs text-slate-400">
+                    {pendingHuman.context.observation.text_excerpt || ""}
+                  </pre>
+                </div>
+              </div>
+              <div>
+                <label className="label" htmlFor="human-guidance">
+                  Guidance for LoopPilot
+                </label>
+                <textarea
+                  id="human-guidance"
+                  className="input"
+                  rows={4}
+                  value={humanGuidance}
+                  onChange={(e) => setHumanGuidance(e.target.value)}
+                  placeholder="Tell LoopPilot how to proceed, e.g. what to do instead or which facts to use…"
+                />
+                <button type="submit" className="btn-primary mt-2 w-full" disabled={resumingHuman}>
+                  {resumingHuman ? "Resuming…" : "Resume with guidance"}
                 </button>
               </div>
             </div>
-          </div>
-        </div>
+          )}
+          {!pendingHuman.context?.observation && (
+            <div className="mt-3">
+              <label className="label" htmlFor="human-guidance">
+                Guidance for LoopPilot
+              </label>
+              <textarea
+                id="human-guidance"
+                className="input"
+                rows={3}
+                value={humanGuidance}
+                onChange={(e) => setHumanGuidance(e.target.value)}
+                placeholder="Tell LoopPilot how to proceed…"
+              />
+              <button type="submit" className="btn-primary mt-2" disabled={resumingHuman}>
+                {resumingHuman ? "Resuming…" : "Resume with guidance"}
+              </button>
+            </div>
+          )}
+        </form>
       )}
 
       {/* Metrics */}
@@ -496,6 +803,25 @@ export function TaskDetail({ taskId, onChanged }: { taskId: string; onChanged?: 
                     <p className="mt-1 text-slate-400">{approval.reason}</p>
                     {approval.resolution_note && (
                       <p className="mt-1 text-slate-300">Note: {approval.resolution_note}</p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {(task.human_requests?.length || 0) > 0 && (
+            <div className="card p-4">
+              <h3 className="text-sm font-semibold text-slate-200">Human input history</h3>
+              <div className="mt-2 space-y-2">
+                {(task.human_requests || []).map((request) => (
+                  <div key={request.id} className="rounded-lg border border-slate-800 p-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <StatusBadge status={request.status} />
+                      <span className="text-slate-500">{timeLabel(request.resolved_at || request.created_at)}</span>
+                    </div>
+                    <p className="mt-1 text-slate-400">{request.reason}</p>
+                    {request.guidance && (
+                      <p className="mt-1 text-slate-300">Guidance: {request.guidance}</p>
                     )}
                   </div>
                 ))}

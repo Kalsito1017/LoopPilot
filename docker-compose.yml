@@ -3,7 +3,7 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: looppilot
-      POSTGRES_PASSWORD: looppilot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-looppilot}
       POSTGRES_DB: looppilot
     ports:
       - "5432:5432"
@@ -17,6 +17,7 @@ services:
 
   fixture:
     build: .
+    image: looppilot:local
     command: ["uv", "run", "--no-sync", "uvicorn", "fixture_site.app:app", "--host", "0.0.0.0", "--port", "8100"]
     environment:
       PYTHONPATH: /app/backend:/app
@@ -25,19 +26,18 @@ services:
 
   backend:
     build: .
+    image: looppilot:local
     env_file:
       - path: .env
         required: false
     environment:
-      DATABASE_URL: postgresql+asyncpg://looppilot:looppilot@postgres:5432/looppilot
+      DATABASE_URL: postgresql+asyncpg://looppilot:${POSTGRES_PASSWORD:-looppilot}@postgres:5432/looppilot
       FIXTURE_BASE_URL: http://fixture:8100
       ALLOWED_DOMAINS: ${ALLOWED_DOMAINS:-localhost,127.0.0.1},localhost,127.0.0.1,fixture
       HOST: 0.0.0.0
       PORT: 8000
     ports:
       - "8000:8000"
-    volumes:
-      - looppilot-artifacts:/app/data/artifacts
     shm_size: "1g"
     depends_on:
       postgres:
@@ -47,4 +47,3 @@ services:
 
 volumes:
   looppilot-pgdata:
-  looppilot-artifacts:

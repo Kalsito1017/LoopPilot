@@ -135,6 +135,44 @@ export function MetricsPage({ metrics }: { metrics: Metrics | null }) {
       </div>
 
       <div className="card p-4">
+        <h3 className="text-sm font-semibold text-slate-200">Usage by model</h3>
+        {metrics.model_usage && metrics.model_usage.length > 0 ? (
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="text-slate-500">
+                <tr>
+                  <th className="py-1.5 pr-3 font-medium">Model (provider)</th>
+                  <th className="py-1.5 pr-3 font-medium">Calls</th>
+                  <th className="py-1.5 pr-3 font-medium">Tokens</th>
+                  <th className="py-1.5 font-medium">Cost</th>
+                </tr>
+              </thead>
+              <tbody>
+                {metrics.model_usage.map((entry) => (
+                  <tr key={`${entry.provider}:${entry.model}`} className="border-t border-slate-800/70">
+                    <td className="py-1.5 pr-3 text-slate-300">
+                      {entry.model}
+                      <span className="ml-2 text-[10px] text-slate-500">{entry.provider}</span>
+                    </td>
+                    <td className="py-1.5 pr-3 font-mono text-slate-300">
+                      {entry.calls}
+                      {entry.error_calls > 0 && (
+                        <span className="ml-1 text-rose-400">({entry.error_calls} err)</span>
+                      )}
+                    </td>
+                    <td className="py-1.5 pr-3 font-mono text-slate-300">{entry.total_tokens.toLocaleString()}</td>
+                    <td className="py-1.5 font-mono text-emerald-300">{formatCost(entry.cost_usd)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="mt-2 text-xs text-slate-500">No LLM calls recorded yet.</p>
+        )}
+      </div>
+
+      <div className="card p-4">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-semibold text-slate-200">Latest benchmark</h3>
           {latest && <StatusBadge status={latest.status} />}

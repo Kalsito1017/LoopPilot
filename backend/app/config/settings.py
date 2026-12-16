@@ -3,7 +3,6 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,6 +25,8 @@ class Settings(BaseSettings):
     # --- Storage -------------------------------------------------------------
     database_url: str = "sqlite+aiosqlite:///./data/looppilot.db"
     artifacts_dir: Path = Path("./data/artifacts")
+    uploads_dir: Path = Path("./data/uploads")
+    max_download_bytes: int = 25_000_000
 
     # --- LLM provider --------------------------------------------------------
     llm_base_url: str = "https://api.deepseek.com"
@@ -38,6 +39,10 @@ class Settings(BaseSettings):
     llm_max_tokens: int | None = None
     llm_input_cost_per_mtok: float = 0.15
     llm_output_cost_per_mtok: float = 0.60
+    # Optional stronger model for replanning/recovery decisions; empty disables escalation.
+    llm_escalation_model: str = ""
+    llm_escalation_input_cost_per_mtok: float | None = None
+    llm_escalation_output_cost_per_mtok: float | None = None
 
     # --- Budgets -------------------------------------------------------------
     default_max_iterations: int = 20
@@ -77,6 +82,15 @@ class Settings(BaseSettings):
     # --- Server --------------------------------------------------------------
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     worker_enabled: bool = True
+    worker_concurrency: int = 1
+    worker_lease_seconds: float = 60.0
+    worker_poll_interval_seconds: float = 1.0
+
+    # --- Security ------------------------------------------------------------
+    # Optional API bearer token. Empty = authentication disabled (local development).
+    api_auth_token: str = ""
+    # Optional Fernet key for encrypting approval action payloads at rest.
+    app_encryption_key: str = ""
 
     @property
     def allowed_domain_list(self) -> list[str]:
@@ -93,6 +107,31 @@ class Settings(BaseSettings):
     @property
     def artifacts_path(self) -> Path:
         return Path(self.artifacts_dir)
+
+    @property
+    def uploads_path(self) -> Path:
+        return Path(self.uploads_dir)
+
+    @property
+    def escalation_model(self) -> str:
+        return (self.llm_escalation_model or "").strip()
+
+    @property
+    def effective_worker_concurrency(self) -> int:
+        return max(1, min(int(self.worker_concurrency or 1), 32))
+
+    def escalation_pricing_rates(self) -> tuple[float, float]:
+        input_rate = (
+            self.llm_escalation_input_cost_per_mtok
+            if self.llm_escalation_input_cost_per_mtok is not None
+            else self.llm_input_cost_per_mtok
+        )
+        output_rate = (
+            self.llm_escalation_output_cost_per_mtok
+            if self.llm_escalation_output_cost_per_mtok is not None
+            else self.llm_output_cost_per_mtok
+        )
+        return float(input_rate), float(output_rate)
 
 
 @lru_cache

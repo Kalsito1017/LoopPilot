@@ -11,7 +11,6 @@ import httpx
 import pytest
 import pytest_asyncio
 import uvicorn
-
 from app.browser.controller import BrowserManager
 from app.config.settings import Settings
 from app.database.session import create_all, dispose_db, init_db
@@ -48,6 +47,7 @@ def make_settings(tmp_path: Path, fixture_base_url: str) -> Settings:
     return Settings(
         database_url=f"sqlite+aiosqlite:///{tmp_path / 'test.db'}",
         artifacts_dir=tmp_path / "artifacts",
+        uploads_dir=tmp_path / "uploads",
         fixture_base_url=fixture_base_url,
         worker_enabled=False,
         retry_base_delay_seconds=0.0,
@@ -69,6 +69,8 @@ def make_settings(tmp_path: Path, fixture_base_url: str) -> Settings:
 async def settings(tmp_path: Path, fixture_base_url: str) -> Settings:
     cfg = make_settings(tmp_path, fixture_base_url)
     cfg.artifacts_path.mkdir(parents=True, exist_ok=True)
+    cfg.uploads_path.mkdir(parents=True, exist_ok=True)
+    (cfg.uploads_path / "sample-resume.txt").write_text("LoopPilot sample applicant resume\n")
     init_db(cfg.database_url)
     await create_all()
     yield cfg
@@ -81,6 +83,8 @@ async def browser_manager(settings: Settings):
         headless=True,
         timeout_ms=settings.browser_timeout_ms,
         artifacts_dir=settings.artifacts_path,
+        uploads_dir=settings.uploads_path,
+        max_download_bytes=settings.max_download_bytes,
         max_observation_chars=settings.max_observation_chars,
         screenshots_enabled=True,
     )

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 
 from app.api.schemas import BenchmarkRunRequest
@@ -84,8 +85,10 @@ async def start_benchmark_run(request: Request, body: BenchmarkRunRequest) -> di
             config={
                 "benchmark_ids": selected,
                 "trials": trials,
+                "budget_overrides": body.budget_overrides or {},
                 "fixture_base_url": settings.fixture_base_url,
                 "model": settings.llm_model,
+                "escalation_model": settings.escalation_model or None,
                 "provider": "openai_compatible",
             },
         )
@@ -108,6 +111,44 @@ async def list_benchmark_runs(limit: int = 50) -> dict[str, Any]:
         return {"items": [serialize_run(r) for r in runs]}
 
 
+@router.get("/benchmarks/compare")
+async def compare_benchmark_runs(
+    run_ids: str = Query(..., description="Comma-separated benchmark run IDs to compare"),
+) -> dict[str, Any]:
+    ids = [item.strip() for item in run_ids.split(",") if item.strip()]
+    if not ids:
+        raise HTTPException(status_code=422, detail="run_ids must contain at least one run id")
+    if len(ids) > 10:
+        raise HTTPException(status_code=422, detail="At most 10 runs can be compared at once")
+    async with session_scope() as session:
+        runs: list[BenchmarkRun] = []
+        for run_id in ids:
+            run = await session.get(BenchmarkRun, run_id)
+            if run is None:
+                raise HTTPException(status_code=404, detail=f"Benchmark run not found: {run_id}")
+            runs.append(run)
+        serialized_runs = [serialize_run(r) for r in runs]
+        per_benchmark: dict[str, dict[str, Any]] = {}
+        benchmark_ids: set[str] = set()
+        for run in runs:
+            summary = run.summary or {}
+            for benchmark_id, stats in (summary.get("per_benchmark") or {}).items():
+                benchmark_ids.add(benchmark_id)
+                per_benchmark.setdefault(benchmark_id, {})[run.id] = stats
+        benchmarks_payload: dict[str, Any] = {}
+        for benchmark_id in sorted(benchmark_ids):
+            definition = get_benchmark(benchmark_id) or {}
+            benchmarks_payload[benchmark_id] = {
+                "name": definition.get("name", benchmark_id),
+                "runs": per_benchmark.get(benchmark_id, {}),
+            }
+        return {
+            "run_ids": [r.id for r in runs],
+            "runs": serialized_runs,
+            "benchmarks": benchmarks_payload,
+        }
+
+
 @router.get("/benchmarks/runs/{run_id}")
 async def get_benchmark_run(run_id: str) -> dict[str, Any]:
     async with session_scope() as session:
@@ -122,3 +163,25 @@ async def get_benchmark_run(run_id: str) -> dict[str, Any]:
             )
         ).scalars().all()
         return serialize_run(run, results=list(results))
+
+
+@router.get("/benchmarks/runs/{run_id}/export")
+async def export_benchmark_run(run_id: str) -> JSONResponse:
+    async with session_scope() as session:
+        run = await session.get(BenchmarkRun, run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Benchmark run not found")
+        results = (
+            await session.execute(
+                select(BenchmarkResult)
+                .where(BenchmarkResult.run_id == run_id)
+                .order_by(BenchmarkResult.id.asc())
+            )
+        ).scalars().all()
+        payload = serialize_run(run, results=list(results))
+        payload["exported_at"] = datetime.now(timezone.utc).isoformat()
+        filename = f"looppilot-benchmark-{run_id}.json"
+        return JSONResponse(
+            content=payload,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )

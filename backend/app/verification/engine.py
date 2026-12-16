@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from app.browser.observer import observation_signature
@@ -80,6 +81,7 @@ class VerificationEngine:
         }:
             if controller is None:
                 return False, "No browser page available for page assertion"
+        _ = saved_results
 
         if kind == "url_contains":
             url = await controller.current_url()
@@ -175,6 +177,50 @@ class VerificationEngine:
             ok = assertion["value"].lower() in haystack
             return ok, f"result expected to contain {assertion['value']!r}"
 
+        if kind in {"download_count_at_least", "download_filename_contains", "download_file_exists"}:
+            downloads = [d for d in (state.get("downloads") or []) if isinstance(d, dict)]
+            completed = [d for d in downloads if d.get("completed")]
+            if kind == "download_count_at_least":
+                expected = assertion["count"]
+                return len(completed) >= expected, f"completed downloads={len(completed)}, expected >= {expected}"
+            if kind == "download_filename_contains":
+                needle = assertion["value"].lower()
+                names = [
+                    f"{d.get('filename', '')} {d.get('suggested_filename', '')}".lower()
+                    for d in completed
+                ]
+                ok = any(needle in name for name in names)
+                return ok, f"download filenames={names}, expected one containing {needle!r}"
+            needle = (assertion.get("filename_contains") or "").lower()
+            matches = [
+                d
+                for d in completed
+                if not needle
+                or needle in str(d.get("filename", "")).lower()
+                or needle in str(d.get("suggested_filename", "")).lower()
+            ]
+            for entry in matches:
+                rel_path = entry.get("path")
+                if controller is not None and rel_path:
+                    artifacts_dir = getattr(getattr(controller, "manager", None), "artifacts_dir", None)
+                    if artifacts_dir is not None and (Path(artifacts_dir) / rel_path).is_file():
+                        return True, f"download artifact exists: {rel_path}"
+                elif entry.get("completed"):
+                    return True, f"download completed: {entry.get('filename')}"
+            return False, f"no completed download artifact matched {needle!r}"
+
+        if kind == "dialog_seen":
+            dialogs = [d for d in (state.get("dialogs") or []) if isinstance(d, dict)]
+            wanted_type = assertion.get("dialog_type")
+            wanted_msg = (assertion.get("message_contains") or "").lower()
+            for dialog in dialogs:
+                if wanted_type and dialog.get("type") != wanted_type:
+                    continue
+                if wanted_msg and wanted_msg not in str(dialog.get("message", "")).lower():
+                    continue
+                return True, f"dialog matched: {dialog}"
+            return False, f"no dialog matched type={wanted_type!r} message_contains={wanted_msg!r} in {dialogs}"
+
         return False, f"Unknown assertion type: {kind}"
 
     async def evaluate_assertions(
@@ -266,7 +312,12 @@ class VerificationEngine:
             )
 
         elif action_type in {ActionType.CLICK, ActionType.PRESS}:
-            if not expected_outcome:
+            has_aux = bool(
+                execution_result.get("dialogs")
+                or execution_result.get("downloads")
+                or execution_result.get("new_tab")
+            )
+            if not expected_outcome and not has_aux:
                 before = observation_signature(pre_observation)
                 after = observation_signature(post_observation)
                 add(
@@ -274,6 +325,18 @@ class VerificationEngine:
                     before != after,
                     "Page state changed after action" if before != after else "Page state did not change after action",
                 )
+            elif has_aux and not expected_outcome:
+                add("auxiliary_effect", True, "Dialog, download, or new tab observed")
+
+        elif action_type == ActionType.UPLOAD:
+            files = execution_result.get("files") or []
+            expected_name = str(action.get("filename", ""))
+            ok = any(
+                str(f.get("name", "")) == expected_name or str(f.get("name", "")) == Path(expected_name).name
+                for f in files
+                if isinstance(f, dict)
+            )
+            add("upload_readback", ok, f"selected files={files}, expected filename {expected_name!r}")
 
         elif action_type == ActionType.BACK:
             if not expected_outcome:
@@ -292,7 +355,7 @@ class VerificationEngine:
             ok = added == expected_added and saved_count >= added
             add("save_results", ok, f"added={added}, expected={expected_added}, saved_count={saved_count}")
 
-        elif action_type in {ActionType.SCROLL, ActionType.WAIT}:
+        elif action_type in {ActionType.SCROLL, ActionType.WAIT, ActionType.SWITCH_TAB, ActionType.CLOSE_TAB}:
             add("execution", True, "Action completed without error")
 
         if expected_outcome and expected_outcome.get("assertions"):

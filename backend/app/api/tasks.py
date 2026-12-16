@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import func, select
 
-from app.api.schemas import ApprovalResolveRequest, TaskCreateRequest
-from app.database.models import ApprovalRequest, Task, TaskEvent
-from app.database.session import get_session, session_scope
-from app.domain import TaskStatus
+from app.api.schemas import TaskCreateRequest
+from app.database.models import ApprovalRequest, HumanInputRequest, Task, TaskEvent
+from app.database.session import session_scope
 from app.execution.events import serialize_event
 from app.execution.metrics import compute_task_metrics
-from app.execution.task_manager import TaskManager, serialize_approval, serialize_task, serialize_task_summary
+from app.execution.task_manager import (
+    TaskManager,
+    serialize_approval,
+    serialize_human_request,
+    serialize_task,
+    serialize_task_summary,
+)
 from app.verification.criteria import CriteriaValidationError
 
 router = APIRouter(tags=["tasks"])
@@ -90,11 +94,30 @@ async def get_task(request: Request, task_id: str) -> dict[str, Any]:
                 .order_by(ApprovalRequest.created_at.desc())
             )
         ).scalars().all()
+        human_requests = (
+            await session.execute(
+                select(HumanInputRequest)
+                .where(HumanInputRequest.task_id == task_id)
+                .order_by(HumanInputRequest.created_at.desc())
+            )
+        ).scalars().all()
+        settings = request.app.state.settings
         data = serialize_task(task)
         data["metrics"] = compute_task_metrics(task)
-        data["approvals"] = [serialize_approval(a) for a in approvals]
+        data["approvals"] = [
+            serialize_approval(a, encryption_key=settings.app_encryption_key) for a in approvals
+        ]
         pending = [a for a in approvals if a.status == "PENDING"]
-        data["pending_approval"] = serialize_approval(pending[0]) if pending else None
+        data["pending_approval"] = (
+            serialize_approval(pending[0], encryption_key=settings.app_encryption_key)
+            if pending
+            else None
+        )
+        data["human_requests"] = [serialize_human_request(r) for r in human_requests]
+        pending_human = [r for r in human_requests if r.status == "PENDING"]
+        data["pending_human_request"] = (
+            serialize_human_request(pending_human[0]) if pending_human else None
+        )
         return data
 
 
@@ -111,13 +134,60 @@ async def cancel_task(request: Request, task_id: str) -> dict[str, Any]:
         if task is None:
             raise HTTPException(status_code=404, detail="Task not found")
         data = serialize_task(task)
+    worker = getattr(request.app.state, "worker", None)
+    active = False
+    if worker is not None and hasattr(worker, "cancel_task"):
+        try:
+            active = bool(worker.cancel_task(task_id))
+        except Exception:  # noqa: BLE001
+            active = False
     browser_manager = getattr(request.app.state, "browser_manager", None)
-    if browser_manager is not None:
+    # Paused/queued tasks have no active coroutine, so close their browser context here.
+    if not active and browser_manager is not None:
         try:
             await browser_manager.close_task(task_id)
         except Exception:  # noqa: BLE001
             pass
     return data
+
+
+@router.post("/tasks/{task_id}/pause")
+async def pause_task(request: Request, task_id: str) -> dict[str, Any]:
+    settings = request.app.state.settings
+    event_bus = request.app.state.event_bus
+    async with session_scope() as session:
+        manager = TaskManager(session, settings, event_bus)
+        try:
+            task = await manager.request_pause(task_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if task is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return serialize_task(task)
+
+
+@router.post("/tasks/{task_id}/resume")
+async def resume_task(request: Request, task_id: str) -> dict[str, Any]:
+    settings = request.app.state.settings
+    event_bus = request.app.state.event_bus
+    async with session_scope() as session:
+        manager = TaskManager(session, settings, event_bus)
+        try:
+            task = await manager.resume_task(task_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if task is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        data = serialize_task(task)
+    worker = getattr(request.app.state, "worker", None)
+    if worker is not None:
+        worker.enqueue(task_id)
+    return data
+
+
+@router.post("/tasks/{task_id}/step")
+async def step_task(request: Request, task_id: str) -> dict[str, Any]:
+    return await resume_task(request, task_id)
 
 
 @router.get("/tasks/{task_id}/metrics")
@@ -246,7 +316,8 @@ async def task_artifact(request: Request, task_id: str, file_path: str):
 
 
 @router.get("/tasks/{task_id}/approvals")
-async def task_approvals(task_id: str) -> dict[str, Any]:
+async def task_approvals(request: Request, task_id: str) -> dict[str, Any]:
+    settings = request.app.state.settings
     async with session_scope() as session:
         await _load_task_or_404(session, task_id)
         approvals = (
@@ -256,4 +327,9 @@ async def task_approvals(task_id: str) -> dict[str, Any]:
                 .order_by(ApprovalRequest.created_at.desc())
             )
         ).scalars().all()
-        return {"items": [serialize_approval(a) for a in approvals]}
+        return {
+            "items": [
+                serialize_approval(a, encryption_key=settings.app_encryption_key)
+                for a in approvals
+            ]
+        }

@@ -6,9 +6,9 @@ import json
 
 import httpx
 import pytest
-
 from app.agents.decider import validate_action, validate_decision
 from app.agents.errors import AgentOutputError
+from app.agents.planner import Planner
 from app.config.redaction import (
     clear_registered_secrets,
     redact_text,
@@ -19,8 +19,8 @@ from app.domain import FailureCategory
 from app.models.openai_compatible import OpenAICompatibleProvider, extract_json_object
 from app.models.pricing import Pricing
 from app.models.provider import LLMError
+
 from tests.helpers import ScriptedProvider, plan_response
-from app.agents.planner import Planner
 
 
 def make_provider(handler, **kwargs) -> OpenAICompatibleProvider:
@@ -178,6 +178,65 @@ async def test_provider_errors_classified():
         await provider.complete([{"role": "user", "content": "hi"}])
     await provider.aclose()
     assert "LLM_API_KEY" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_provider_per_model_pricing_and_model_override():
+    captured = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured.append(body["model"])
+        return httpx.Response(
+            200,
+            json=completion_payload(
+                content='{"ok": true}',
+                usage={"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500},
+            ),
+        )
+
+    provider = make_provider(
+        handler,
+        model="base-model",
+        pricing=Pricing(input_cost_per_mtok=1.0, output_cost_per_mtok=2.0),
+        model_pricing={
+            "base-model": Pricing(input_cost_per_mtok=1.0, output_cost_per_mtok=2.0),
+            "strong-model": Pricing(input_cost_per_mtok=1.0, output_cost_per_mtok=3.0),
+        },
+    )
+    base_resp = await provider.complete(
+        [{"role": "user", "content": "hi"}], schema={"type": "object"}, schema_name="x"
+    )
+    strong_resp = await provider.complete(
+        [{"role": "user", "content": "hi"}],
+        schema={"type": "object"},
+        schema_name="x",
+        model="strong-model",
+    )
+    await provider.aclose()
+    assert captured == ["base-model", "strong-model"]
+    assert base_resp.usage.cost_usd == pytest.approx(0.002)
+    assert strong_resp.usage.cost_usd == pytest.approx(0.0025)
+
+
+def test_provider_from_settings_builds_pricing_map():
+    from app.config.settings import Settings
+    from app.models.openai_compatible import provider_from_settings
+
+    settings = Settings(
+        llm_api_key="test",
+        llm_base_url="https://api.example.test",
+        llm_model="base-model",
+        llm_input_cost_per_mtok=0.1,
+        llm_output_cost_per_mtok=0.2,
+        llm_escalation_model="strong-model",
+        llm_escalation_input_cost_per_mtok=1.0,
+        llm_escalation_output_cost_per_mtok=3.0,
+    )
+    provider = provider_from_settings(settings)
+    assert provider.model_pricing["base-model"].input_cost_per_mtok == 0.1
+    assert provider.model_pricing["strong-model"].input_cost_per_mtok == 1.0
+    assert provider.model_pricing["strong-model"].output_cost_per_mtok == 3.0
 
 
 @pytest.mark.asyncio
